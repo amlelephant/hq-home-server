@@ -1,7 +1,7 @@
 # hq-home-server
 
 My home server, as code. One Ubuntu box with an RTX 3060 Ti, reachable only over my Tailscale network. It runs
-a personal assistant on a local language model, my web pages, monitoring, backups, a game server, and a lab
+a personal assistant on a local language model, my web pages, monitoring, backups, game servers (Satisfactory and Minecraft), and a lab
 where I train models for my other projects.
 
 Everything here is set up by small, re-runnable install scripts, and most of it has tests.
@@ -14,7 +14,7 @@ Everything here is set up by small, re-runnable install scripts, and most of it 
 - Memory: notes pulled from my own texts with search by meaning (nomic embeddings). `!why` shows which notes a
   reply leaned on, and `!forget` deletes one.
 - Does things through code, not by claiming to: calendar changes, a task list, reminders, food and weight logs,
-  workout photos, turning the game server on and off, voice memos (local Whisper on the CPU).
+  workout photos, turning the game servers on and off, voice memos (local Whisper on the CPU).
 - Honesty checks: a reply that says she did something nothing did is thrown out and rewritten. Answers about the
   server are checked against the files she actually read.
 - Texts first only when it's worth it. A few times a day she looks at what's due and decides whether anything
@@ -24,8 +24,9 @@ Everything here is set up by small, re-runnable install scripts, and most of it 
 hardened systemd service (no network but localhost, read-only system, its own user).
 
 **Home page and monitoring** (`stacks/dashboard/`): Homepage, Uptime Kuma, a health feed, and an on/off switch
-for the game server. The switch's container can't start anything itself: it drops a word in a folder and a root
-job on the host does the work.
+for each game server. The switch's container can't start anything itself: it drops a word in a folder and a root
+job on the host does the work. Each server turns itself off when nobody's been on for a while (30 minutes for
+Satisfactory, 3 days for Minecraft).
 
 **Helpers that use Claude** (`setup/admin`, `setup/calendar`): a morning pass over my calendar, email and course
 due dates, run headless with a narrow tool allowlist. Every change it makes is recorded and can be undone.

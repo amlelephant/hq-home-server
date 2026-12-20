@@ -1,8 +1,0 @@
-[Unit]
-Description=Turn Satisfactory off when nobody has been on for 30 minutes
-After=docker.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/hq-satisfactory-idle
-TimeoutStartSec=5min

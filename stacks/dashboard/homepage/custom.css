@@ -111,8 +111,9 @@ a.service-title-text:focus-visible .service-name {
 /* no footer controls, no loading spinner */
 #footer, .animate-spin { display: none !important; }
 
-/* Satisfactory's on/off: a plain word on the right, like the status words */
-.service[data-name="Satisfactory"] .service-title-text { position: relative; }
+/* the game servers' on/off: a plain word on the right, like the status words */
+.service[data-name="Satisfactory"] .service-title-text,
+.service[data-name="Minecraft"] .service-title-text { position: relative; }
 .hq-switch {
   position: absolute;
   right: 0;

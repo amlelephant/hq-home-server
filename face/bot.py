@@ -45,7 +45,7 @@ HELP = ("!profile shows what i know about you, !diary what i wrote about our las
         "ask me to add, move or check things on your calendar\n"
         "ask what's due, or tell me to add something to your list\n"
         "remind me at 3 to call mom, or ask what reminders you have\n"
-        "turn the satisfactory server on or off, or ask if anyone's on\n"
+        "turn the satisfactory or minecraft server on or off, or ask if anyone's on\n"
         "send a photo of your workout log with the caption workout and i'll log it\n"
         "send a voice memo and i'll listen to it like a text\n"
         "!memory shows what i remember\n!forget 3 erases that note\n"

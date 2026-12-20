@@ -132,16 +132,27 @@ fake = Fake(texts=[good])
 check("a true one goes out", checkin.sunday(fake.chat, r, at(13, 18, 30)) == good)
 check("she saw the week", "average weight 156.2" in fake.asked[0] and "Made up essay" in fake.asked[0])
 
-# the game server
+# the game servers
 now = dt.datetime.now().timestamp()
-Path(folder, "status.json").write_text(json.dumps({"time": now, "satisfactory": {"value": "off", "players": None}}))
-check("status", abilities.game("status") == "the satisfactory server is off")
-check("turning it on drops the word for the root switch", "turning the satisfactory server on" in abilities.game("on")
-      and Path(folder, "game/want").read_text() == "on")
-Path(folder, "status.json").write_text(json.dumps({"time": now, "satisfactory": {"value": "on", "players": 2}}))
-Path(folder, "game/want").unlink()
-check("never kicks people on her own", "2 people are on" in abilities.game("off") and not Path(folder, "game/want").exists())
-check("already on", abilities.game("on") == "the satisfactory server is already on")
+for name in ("satisfactory", "minecraft"):
+    Path(folder, "game", name).mkdir(parents=True, exist_ok=True)
+Path(folder, "status.json").write_text(json.dumps({"time": now, "satisfactory": {"value": "off", "players": None},
+                                                   "minecraft": {"value": "on", "players": 0}}))
+check("status of both", abilities.game("status") == "the satisfactory server is off\nthe minecraft server is on, nobody on")
+check("status of one", abilities.game("minecraft status") == "the minecraft server is on, nobody on")
+check("turning one on drops the word in its folder", "turning the satisfactory server on" in abilities.game("satisfactory on")
+      and Path(folder, "game/satisfactory/want").read_text() == "on" and not Path(folder, "game/minecraft/want").exists())
+check("on without saying which asks", abilities.game("on") == "which one, satisfactory or minecraft?")
+Path(folder, "status.json").write_text(json.dumps({"time": now, "satisfactory": {"value": "on", "players": 2},
+                                                   "minecraft": {"value": "off", "players": None}}))
+Path(folder, "game/satisfactory/want").unlink()
+check("never kicks people on her own", "2 people are on" in abilities.game("satisfactory off")
+      and not Path(folder, "game/satisfactory/want").exists())
+check("already on", abilities.game("satisfactory on") == "the satisfactory server is already on")
+check("minecraft on says when it turns off", "3 days" in abilities.game("minecraft on")
+      and Path(folder, "game/minecraft/want").read_text() == "on")
+check("a stale status isn't trusted", (Path(folder, "status.json").write_text(json.dumps({"time": now - 900}))
+      or True) and abilities.game("status").startswith("i can't tell"))
 
 # jobs from hq-job
 import jobs  # noqa: E402

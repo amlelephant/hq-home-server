@@ -79,10 +79,10 @@ install -d -m 2750 -o amlelephant -g 10002 /srv/hq/shared/meals/out
 install -d -m 755 -o root -g root /srv/hq/shared /srv/hq/shared/calendar
 install -d -m 2770 -o 10002 -g amlelephant /srv/hq/shared/calendar/in
 install -d -m 2750 -o amlelephant -g 10002 /srv/hq/shared/calendar/out
-install -d -m 700 -o 10002 -g 10002 /srv/hq/shared/satisfactory-chat  # "turn satisfactory on": one word, for the root switch
+install -d -m 700 -o 10002 -g 10002 /srv/hq/shared/satisfactory-chat /srv/hq/shared/minecraft-chat  # "turn minecraft on": one word, for the root switch
 install -d -m 2750 -o amlelephant -g 10002 /srv/hq/shared/deploy     # install offers from hq-github sync; she reads them
 install -d -m 700 -o 10002 -g 10002 /srv/hq/shared/deploy-in         # his yes to an install: one commit id, for root
-install -d -m 755 /var/lib/hq-status  # the server status she reads (whether satisfactory is on)
+install -d -m 755 /var/lib/hq-status  # the server status she reads (whether the game servers are on)
 install -d -m 2750 -o amlelephant -g 10002 /srv/hq/shared/jobs  # hq-job states, for her to read
 secret() {
   [ -s "$1" ] || (umask 077; openssl rand -hex 32 > "$1")

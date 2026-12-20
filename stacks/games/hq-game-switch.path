@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch for a game server on/off request (home page button or the assistant)
+
+[Path]
+PathExists=/srv/hq/shared/satisfactory/want
+PathExists=/srv/hq/shared/satisfactory-chat/want
+PathExists=/srv/hq/shared/minecraft/want
+PathExists=/srv/hq/shared/minecraft-chat/want
+MakeDirectory=no
+
+[Install]
+WantedBy=paths.target

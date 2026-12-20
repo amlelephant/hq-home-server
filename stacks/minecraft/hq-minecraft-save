@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Root, around the nightly backup (hq-backup.service drop-in): "off" saves the world and pauses saving so the backup
+# copies a world that isn't being written; "on" turns saving back on. Does nothing if the server isn't running.
+set -euo pipefail
+CONTAINER=minecraft-minecraft-1
+[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = true ] || exit 0
+case "${1:-}" in
+  off) docker exec "$CONTAINER" rcon-cli save-off >/dev/null; docker exec "$CONTAINER" rcon-cli save-all flush >/dev/null ;;
+  on)  docker exec "$CONTAINER" rcon-cli save-on >/dev/null ;;
+  *)   echo "usage: hq-minecraft-save off|on"; exit 1 ;;
+esac

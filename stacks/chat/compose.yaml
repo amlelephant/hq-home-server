@@ -134,8 +134,9 @@ services:
       - /srv/hq/private/body-out:/body-out:ro
       # calendar requests out to the helper (just the request), its answers back
       - /srv/hq/shared/calendar:/calendar
-      # the Satisfactory server: she drops "on" or "off" for the root switch, and reads whether it's on
-      - /srv/hq/shared/satisfactory-chat:/game-in
+      # the game servers: she drops "on" or "off" for the root switch, and reads whether each is on
+      - /srv/hq/shared/satisfactory-chat:/game-in/satisfactory
+      - /srv/hq/shared/minecraft-chat:/game-in/minecraft
       # long jobs he runs with hq-job: their state, read only, so she can tell him when one is done
       - /srv/hq/shared/jobs:/jobs:ro
       - /srv/hq/shared/deploy:/deploy:ro   # merged code waiting to be installed (hq-github sync)

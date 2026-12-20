@@ -85,14 +85,14 @@ def chat():
     return row("Up", True)
 
 
-def satisfactory():
-    """On or off, for the home page's button. Not a health row: off is fine."""
-    out = subprocess.run(["/usr/bin/docker", "inspect", "-f", "{{.State.Running}}", "satisfactory-satisfactory-1"],
+def game(name):
+    """A game server on or off, for the home page's button and the assistant. Not a health row: off is fine."""
+    out = subprocess.run(["/usr/bin/docker", "inspect", "-f", "{{.State.Running}}", f"{name}-{name}-1"],
                          capture_output=True, text=True, timeout=5, env={"PATH": "/usr/bin:/bin", "DOCKER_CONFIG": "/nonexistent"})
     on = out.returncode == 0 and out.stdout.strip() == "true"
     players = None
-    try:  # written by hq-satisfactory-idle every 5 minutes
-        seen = json.loads(Path("/var/lib/hq-status/satisfactory-players.json").read_text())
+    try:  # written by hq-game-idle every 5 minutes
+        seen = json.loads(Path(f"/var/lib/hq-status/{name}-players.json").read_text())
         players = seen["players"] if time.time() - seen["at"] < 900 else None
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -103,7 +103,8 @@ def satisfactory():
 def collect():
     data = {"time": time.time()}
     for name, check in (("chat", chat), ("backup", backup), ("ssd", lambda: disk("/")), ("media", media),
-                        ("memory", memory), ("cpu", cpu), ("gpu", gpu), ("satisfactory", satisfactory)):
+                        ("memory", memory), ("cpu", cpu), ("gpu", gpu),
+                        ("satisfactory", lambda: game("satisfactory")), ("minecraft", lambda: game("minecraft"))):
         try:
             data[name] = check()
         except Exception:

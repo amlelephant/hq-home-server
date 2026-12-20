@@ -45,7 +45,8 @@ INSTALLERS = [
     ("stacks/dashboard/", "stacks/dashboard/install.sh"),
     ("stacks/satisfactory/compose.yaml", "stacks/satisfactory/install.sh"),
     ("stacks/satisfactory/install.sh", "stacks/satisfactory/install.sh"),
-    ("stacks/satisfactory/", "stacks/satisfactory/install-switch.sh"),
+    ("stacks/minecraft/", "stacks/minecraft/install.sh"),
+    ("stacks/games/", "stacks/games/install.sh"),
     ("setup/admin/", "setup/admin/install.sh"),
     ("setup/calendar/", "setup/calendar/install.sh"),
     ("setup/fitness/", "setup/fitness/install.sh"),
@@ -65,7 +66,7 @@ INSTALLERS = [
 # the ones a yes to the assistant may run. Never this script's own installer, backups, disks or Docker itself: those stay
 # a deliberate sudo by hand.
 ONE_TAP = {"stacks/web-chat/install.sh", "stacks/dashboard/install.sh", "stacks/satisfactory/install.sh",
-           "stacks/satisfactory/install-switch.sh", "setup/admin/install.sh", "setup/calendar/install.sh",
+           "stacks/minecraft/install.sh", "stacks/games/install.sh", "setup/admin/install.sh", "setup/calendar/install.sh",
            "setup/fitness/install.sh", "setup/meals/install.sh", "setup/look/install.sh", "setup/jobs/install.sh",
            "setup/lights/install.sh", "setup/ops/install-status.sh", "setup/ops/guard/install.sh", "lab/install.sh",
            "stacks/chat/install.sh"}

@@ -1,0 +1,8 @@
+[Unit]
+Description=Turn game servers off when nobody has been on for a while (Satisfactory 30 minutes, Minecraft 3 days)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-game-idle
+TimeoutStartSec=10min

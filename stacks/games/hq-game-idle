@@ -1,0 +1,160 @@
+#!/usr/bin/python3 -I
+"""Root, every 5 minutes (hq-game-idle.timer). Turns each game server off after its idle time with nobody on, so its
+memory goes back to the rest of hq: Satisfactory after 30 minutes, Minecraft after 3 days. Asks each server itself how
+many are playing. If it can't tell, it never turns it off: a wrong "nobody's on" would kick people.
+
+Writes /var/lib/hq-status/<game>-players.json {"players", "empty_since", "at"} for the status row.
+"""
+import json
+import socket
+import ssl
+import struct
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+HQ_IP = "@HQ_IP@"  # the installer fills in hq's Tailscale address
+ENV = {"PATH": "/usr/bin:/bin", "DOCKER_CONFIG": "/nonexistent"}
+
+
+# ---- Satisfactory: its HTTPS API, passwordless login ----
+
+def satisfactory_call(function, data=None, token=None):
+    body = json.dumps({"function": function, **({"data": data} if data else {})}).encode()
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE  # its own self-signed certificate, on hq itself
+    with urllib.request.urlopen(urllib.request.Request(f"https://{HQ_IP}:7777/api/v1", body, headers), timeout=10,
+                                context=context) as r:
+        return json.load(r)
+
+
+def find(value, key):
+    if isinstance(value, dict):
+        if key in value:
+            return value[key]
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            got = find(item, key)
+            if got is not None:
+                return got
+    return None
+
+
+def satisfactory_players():
+    """How many are on, or None if the server won't say."""
+    try:
+        token = find(satisfactory_call("PasswordlessLogin", {"MinimumPrivilegeLevel": "Client"}), "authenticationToken")
+        count = find(satisfactory_call("QueryServerState", token=token), "numConnectedPlayers")
+        return int(count) if count is not None else None
+    except Exception:
+        return None
+
+
+# ---- Minecraft: the server list ping, what the game's own server list uses ----
+
+def varint(n):
+    out = b""
+    while True:
+        byte, n = n & 0x7F, n >> 7
+        out += bytes([byte | (0x80 if n else 0)])
+        if not n:
+            return out
+
+
+def read_varint(sock):
+    n = 0
+    for shift in range(0, 35, 7):
+        byte = sock.recv(1)
+        if not byte:
+            raise OSError("closed")
+        n |= (byte[0] & 0x7F) << shift
+        if not byte[0] & 0x80:
+            return n
+    raise OSError("bad varint")
+
+
+def minecraft_players(host=None, port=25565, timeout=10):
+    """How many are on, or None if the server won't say (still starting, or off)."""
+    host = host or HQ_IP
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            name = host.encode()
+            # handshake (any protocol version works for a status ping), then "status request"
+            handshake = varint(0) + varint(767) + varint(len(name)) + name + struct.pack(">H", port) + varint(1)
+            sock.sendall(varint(len(handshake)) + handshake + varint(1) + varint(0))
+            read_varint(sock)  # packet length
+            if read_varint(sock) != 0:
+                return None
+            size = read_varint(sock)
+            if size > 1 << 20:
+                return None
+            data = b""
+            while len(data) < size:
+                chunk = sock.recv(size - len(data))
+                if not chunk:
+                    return None
+                data += chunk
+        count = json.loads(data)["players"]["online"]
+        return int(count) if isinstance(count, int) and count >= 0 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+GAMES = {
+    "satisfactory": {"idle": 30 * 60, "players": satisfactory_players, "said": "30 minutes"},
+    "minecraft": {"idle": 3 * 24 * 3600, "players": minecraft_players, "said": "3 days"},
+}
+
+
+def running_for(game):
+    """Seconds the game's container has been up, or None if it isn't running."""
+    out = subprocess.run(["/usr/bin/docker", "inspect", "-f", "{{.State.Running}} {{.State.StartedAt}}",
+                          f"{game}-{game}-1"], capture_output=True, text=True, timeout=10, env=ENV)
+    parts = out.stdout.split()
+    if out.returncode or not parts or parts[0] != "true":
+        return None
+    started = subprocess.run(["/usr/bin/date", "-d", parts[1], "+%s"], capture_output=True, text=True, timeout=5)
+    return time.time() - int(started.stdout.strip()) if started.returncode == 0 else 0
+
+
+def check(game, rules, now, up, count, old):
+    """The new state for a game, and whether to turn it off now. Pure, for the tests."""
+    if up is None:
+        return {"players": None, "empty_since": None, "at": now}, False
+    empty = old.get("empty_since") if count == 0 else None
+    if count == 0 and not empty:
+        empty = now
+    off = count == 0 and bool(empty) and now - empty >= rules["idle"] and up >= rules["idle"]
+    if off:
+        return {"players": None, "empty_since": None, "at": now}, True
+    return {"players": count, "empty_since": empty, "at": now}, False
+
+
+def main():
+    for game, rules in GAMES.items():
+        app = Path(f"/opt/hq/{game}/compose.yaml")
+        if not app.exists():
+            continue  # not installed
+        where = Path(f"/var/lib/hq-status/{game}-players.json")
+        try:
+            old = json.loads(where.read_text())
+        except (OSError, ValueError):
+            old = {}
+        now = time.time()
+        up = running_for(game)
+        state, off = check(game, rules, now, up, rules["players"]() if up is not None else None, old)
+        if off:
+            subprocess.run(["/usr/bin/docker", "compose", "-f", str(app), "stop"], timeout=300, env=ENV, check=False)
+            print(f"{game}: nobody on for {rules['said']}, turned off")
+            subprocess.run(["/usr/bin/systemctl", "start", "hq-status.service"], timeout=60, check=False)
+        tmp = where.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.chmod(0o644)
+        tmp.replace(where)
+
+
+if __name__ == "__main__":
+    main()

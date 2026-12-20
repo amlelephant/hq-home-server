@@ -10,6 +10,8 @@
         href: https://{{HOMEPAGE_VAR_HQ_NAME}}/chat
     - Satisfactory:
         description: "{{HOMEPAGE_VAR_HQ_IP}}, port 7777"
+    - Minecraft:
+        description: "{{HOMEPAGE_VAR_HQ_IP}} (Java, Paper)"
     - Uptime Kuma:
         href: http://hq:3001
         siteMonitor: http://uptime-kuma:3001

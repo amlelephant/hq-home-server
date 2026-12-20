@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Root, started by hq-game-switch.path when the home page's button or the assistant drops a request.
+# For each game: reads exactly one word, "on" or "off", and starts or stops that game's server. Anything else is
+# thrown away. Each game has two drop folders: /srv/hq/shared/<game> (the home page's button) and
+# /srv/hq/shared/<game>-chat (the assistant, when he texts her to turn it on or off).
+set -euo pipefail
+
+GAMES="satisfactory minecraft"
+
+for GAME in $GAMES; do
+  APP=/opt/hq/$GAME/compose.yaml
+  # root only writes outside the folders others can write to, so nothing planted there can redirect it
+  DOING=/var/lib/hq-status/$GAME-doing
+  word=""
+  for DIR in "/srv/hq/shared/$GAME" "/srv/hq/shared/$GAME-chat"; do
+    [ -d "$DIR" ] && [ ! -L "$DIR" ] || continue
+    find "$DIR" -maxdepth 1 -name '.want.part' -mmin +1 -delete  # a write that never finished
+    WANT="$DIR/want"
+    [ -e "$WANT" ] || [ -L "$WANT" ] || continue
+    if [ -L "$WANT" ] || [ ! -f "$WANT" ]; then rm -f -- "$WANT"; continue; fi
+    got=$(head -c 8 -- "$WANT" | tr -dc 'a-z')
+    rm -f -- "$WANT"
+    case "$got" in on|off) word=$got ;; esac   # the newest press wins
+  done
+  case "$word" in on|off) ;; *) continue ;; esac
+  [ -f "$APP" ] || { echo "$GAME: not installed"; continue; }
+
+  printf '%s' "$word" > "$DOING"   # the button shows Starting… or Stopping… until this is gone
+  case "$word" in
+    on)  docker compose -f "$APP" up -d || true ;;
+    off) docker compose -f "$APP" stop || true ;;   # stop_grace_period gives it time to save
+  esac
+  systemctl start hq-status.service || true  # the new state before "doing" goes, so the button never flickers back
+  rm -f -- "$DOING"
+  echo "$GAME: $word"
+done
+systemctl start hq-status.service || true

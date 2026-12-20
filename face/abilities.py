@@ -62,8 +62,9 @@ remind: he asks to be reminded of something at a time or on a day ("remind me at
 reminders: he asks what reminders he has set.
 unremind: he asks to cancel or remove a reminder. task is which one, in his words.
 jobs: he asks how his long jobs on hq are going (training runs, hq-job), or whether one is done.
-game: he asks to turn the satisfactory server on or off, or whether it's on or who's playing. task is "on", "off" or
-     "status".
+game: he asks to turn a game server on or off (satisfactory or minecraft), or whether one is on or who's playing.
+     task is the game and what to do: "satisfactory on", "minecraft off", "minecraft status". Just "status" if he
+     asks about the game servers without saying which.
 If he isn't asking for any of these (like email, research on the internet, writing, or just talking), return no actions.
 
 Each task must make sense on its own: replace "it", "that" and "the thing" with what they are, using the earlier
@@ -363,35 +364,52 @@ class Voiced(str):
     voiced = True
 
 
-GAME_IN = Path(os.environ.get("BOT_GAME_IN", "/game-in"))
+GAME_IN = Path(os.environ.get("BOT_GAME_IN", "/game-in"))  # /game-in/<game>: one word for the root switch
 STATUS = Path(os.environ.get("BOT_STATUS", "/status/status.json"))
+GAMES = {"satisfactory": "it turns itself off after 30 minutes with nobody on",
+         "minecraft": "it turns itself off after 3 days with nobody on"}
 
 
 def game(task):
-    """The Satisfactory server: on, off, or how it is. A root job on hq does the flipping."""
+    """A game server: on, off, or how it is. A root job on hq does the flipping."""
+    words = (task or "").strip().lower().split()
+    which = [g for g in GAMES if g in words]
+    word = next((w for w in words if w in ("on", "off")), "status")
     try:
         data = json.loads(STATUS.read_text())
-        row = data["satisfactory"] if dt.datetime.now().timestamp() - data["time"] < 300 else None
+        fresh = dt.datetime.now().timestamp() - data["time"] < 300
     except (OSError, ValueError, KeyError, TypeError):
-        row = None
-    on = row and row.get("value") == "on"
-    word = (task or "").strip().lower()
-    if word not in ("on", "off"):
-        if not row:
-            return "i can't tell if the satisfactory server is on right now"
-        players = row.get("players")
-        return ("the satisfactory server is off" if not on else "the satisfactory server is on" +
+        data, fresh = {}, False
+
+    def row(name):
+        got = data.get(name) if fresh else None
+        return got if isinstance(got, dict) else None
+
+    def how(name):
+        got = row(name)
+        if not got:
+            return f"i can't tell if the {name} server is on right now"
+        players = got.get("players")
+        return (f"the {name} server is off" if got.get("value") != "on" else f"the {name} server is on" +
                 (f", {players} playing" if players else ", nobody on" if players == 0 else ""))
-    if row and (word == "on") == on:
-        return f"the satisfactory server is already {word}"
-    if word == "off" and row and row.get("players"):
-        return (f"{row['players']} {'person is' if row['players'] == 1 else 'people are'} on the satisfactory server "
+
+    if word == "status" or not which:
+        if word != "status" and not which:
+            return "which one, satisfactory or minecraft?"
+        return "\n".join(how(name) for name in (which or GAMES))
+    name = which[0]
+    got = row(name)
+    on = bool(got) and got.get("value") == "on"
+    if got and (word == "on") == on:
+        return f"the {name} server is already {word}"
+    if word == "off" and got and got.get("players"):
+        return (f"{got['players']} {'person is' if got['players'] == 1 else 'people are'} on the {name} server "
                 "right now. turn it off from http://hq if you're sure")
-    part = GAME_IN / ".want.part"
+    part = GAME_IN / name / ".want.part"
     part.write_text(word)
-    part.replace(GAME_IN / "want")
-    return ("turning the satisfactory server on. it takes a few minutes to be ready" if word == "on"
-            else "turning the satisfactory server off. it saves first")
+    part.replace(GAME_IN / name / "want")
+    return (f"turning the {name} server on. it takes a few minutes to be ready, and {GAMES[name]}" if word == "on"
+            else f"turning the {name} server off. it saves first")
 
 
 def act(chat, text, calendar=None, earlier="", look=None, meal=None, plan=None, more=None):

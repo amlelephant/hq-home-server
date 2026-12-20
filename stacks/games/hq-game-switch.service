@@ -1,0 +1,8 @@
+[Unit]
+Description=Start or stop a game server, as asked from the hq home page or the assistant
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-game-switch
+TimeoutStartSec=10min

@@ -1,0 +1,35 @@
+# Minecraft Java server (Paper). Install or apply changes: sudo bash /srv/hq/stacks/minecraft/install.sh
+# The port is bound to the Tailscale IP only. Never use 0.0.0.0: Docker bypasses ufw.
+# Anyone on the tailnet can join (no whitelist); online mode still checks every player's Minecraft account.
+name: minecraft
+
+services:
+  minecraft:
+    image: itzg/minecraft-server:2026.12.0-java25@sha256:a24eddcd8030a3d1debf24ab0a569203838481abf77bcf8225c9ee4254b066b1
+    restart: unless-stopped
+    user: "1000:1000"            # whole container unprivileged
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 90s       # time to save the world on shutdown
+    ports:
+      - "${HQ_IP:?run the minecraft installer}:25565:25565/tcp"
+    environment:
+      EULA: "${MINECRAFT_EULA:?run the minecraft installer, it asks about the EULA}"
+      TYPE: PAPER
+      VERSION: LATEST            # newest Minecraft that Paper supports, checked on each start
+      MEMORY: 5G                 # Java's heap; the container gets 6 GB in all, the rest is Java's own overhead
+      OPS: Cleetus__
+      ENABLE_WHITELIST: "false"
+      ONLINE_MODE: "true"
+      MOTD: "hq"
+      MAX_PLAYERS: "10"
+      DIFFICULTY: normal
+      VIEW_DISTANCE: "10"
+      USE_AIKAR_FLAGS: "true"    # the usual garbage-collector tuning for Paper
+      ENABLE_ROLLING_LOGS: "true"
+      TZ: America/Chicago
+    mem_limit: 6g
+    mem_reservation: 2g
+    volumes:
+      # the world, settings and plugins: inside /srv/hq so the nightly restic backup keeps them
+      - /srv/hq/data/minecraft:/data

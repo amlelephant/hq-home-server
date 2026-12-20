@@ -12,9 +12,9 @@
   setInterval(apply, 60 * 1000);
 })();
 
-// Satisfactory: one word on its row, "On" or "Off". Pressing it flips the server (stopping asks first).
-(function () {
-  var URL = location.protocol + "//" + location.hostname + ":8091/satisfactory";
+// Game servers: one word on each one's row, "On" or "Off". Pressing it flips that server (stopping asks first).
+["Satisfactory", "Minecraft"].forEach(function (name) {
+  var URL = location.protocol + "//" + location.hostname + ":8091/" + name.toLowerCase();
   var now = { state: "unknown", pending: null };
 
   function label() {
@@ -23,7 +23,7 @@
     return { on: "On", off: "Off" }[now.state] || "Unknown";
   }
   function button() {
-    var row = document.querySelector('.service[data-name="Satisfactory"] .service-title-text');
+    var row = document.querySelector('.service[data-name="' + name + '"] .service-title-text');
     if (!row) return null;
     var b = row.querySelector(".hq-switch");
     if (!b) {
@@ -50,7 +50,7 @@
   function press() {
     if (now.pending || now.state === "unknown") return;
     var want = now.state === "on" ? "off" : "on";
-    if (want === "off" && !confirm("Turn the Satisfactory server off? Anyone playing gets disconnected. It saves first.")) return;
+    if (want === "off" && !confirm("Turn the " + name + " server off? Anyone playing gets disconnected. It saves first.")) return;
     fetch(URL, { method: "POST", headers: { "X-HQ-Switch": "1" }, body: want })
       .then(function (r) { if (!r.ok) throw r; return r.json(); })
       .then(function (d) { now = d; show(); })
@@ -59,4 +59,4 @@
   check();
   setInterval(check, 5000);
   setInterval(show, 1000);  // the page redraws its rows now and then; put the button back
-})();
+});
