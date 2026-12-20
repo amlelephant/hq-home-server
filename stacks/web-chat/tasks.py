@@ -34,6 +34,7 @@ TIMES = [
     re.compile(r"(?:\b(?:at|by)\s+|@\s*)?\b(noon|midnight)\b", re.I),
 ]
 COURSE = re.compile(r"\[\[([^\]\n]{1,40})\]\]|(?:^|\s)#([A-Za-z]{1,4}\d{3}[A-Za-z]?)\b")
+CODE = re.compile(r"\b([A-Za-z]{1,4})(\s?)(\d{3}[A-Za-z]?)\b")
 NUMBERS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3}
 
 
@@ -104,15 +105,27 @@ def tidy(text):
     return text.strip(" ,;:-–")
 
 
-def parse(text, now=None):
-    """(title, course, due date or None, "HH:MM" or None). The first date and time win."""
-    today = (now or dt.datetime.now()).date()
-    text = " ".join(text.split())
-    course = None
+def find_course(text, courses=()):
+    """(course, span) or (None, None). [[name]] and #code always count; so does a course already in use however
+    it's typed ("cs 314h"), and a new one written solid like CS314H. "room 101" or "a100" stay words."""
     found = COURSE.search(text)
     if found:
-        course = (found[1] or found[2]).strip().upper().replace(" ", "")
-        text = (text[:found.start()] + " " + text[found.end():]).strip()
+        return (found[1] or found[2]).strip().upper().replace(" ", ""), found.span()
+    for m in CODE.finditer(text):
+        code = (m[1] + m[3]).upper()
+        if code in courses or (not m[2] and len(m[1]) > 1):
+            return code, m.span()
+    return None, None
+
+
+def parse(text, now=None, courses=()):
+    """(title, course, due date or None, "HH:MM" or None). The first date and time win.
+    courses: the ones already in use, so they match however they're typed."""
+    today = (now or dt.datetime.now()).date()
+    text = " ".join(text.split())
+    course, span = find_course(text, courses)
+    if course:
+        text = (text[:span[0]] + " " + text[span[1]:]).strip()
     cut, when, clock = [], None, None
     for kind, pattern in DATES:
         for m in pattern.finditer(text):
@@ -173,13 +186,16 @@ class Tasks:
         os.replace(tmp, self.export_to)
 
     def add(self, text, source="web"):
-        title, course, when, clock = parse(text[:1000])
+        title, course, when, clock = parse(text[:1000], courses=self.courses())
         with self.lock:
             number = self.db.execute(
                 "insert into tasks(title,course,due,at,added,source) values(?,?,?,?,?,?)",
                 (title, course, when.isoformat() if when else None, clock if when else None, time.time(), source)).lastrowid
         self.export()
         return number
+
+    def courses(self):
+        return {r["course"] for r in self.run("select distinct course from tasks where course is not null")}
 
     def get(self, number):
         rows = self.run("select * from tasks where id=?", number)
@@ -231,7 +247,10 @@ class Tasks:
             elif m[1] != " ":
                 done = time.time()
             _, course, when, clock = parse(body)
-            title = COURSE.sub(" ", body, count=1).strip() if course else body
+            span = find_course(" ".join(body.split()))[1]
+            title = " ".join(body.split())
+            if span:
+                title = (title[:span[0]] + " " + title[span[1]:]).strip()
             with self.lock:
                 self.db.execute("insert into tasks(title,course,due,at,added,done,source) values(?,?,?,?,?,?,'import')",
                                 (" ".join(title.split()), course, when.isoformat() if (when and not done) else None,

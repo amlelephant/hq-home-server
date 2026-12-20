@@ -11,6 +11,6 @@ One sign-in covers both. Who gets in:
 The page has no JavaScript, stores nothing and logs no text. Deleting a text is done in Element.
 
 - Test after editing: `python3 -I -B /srv/hq/stacks/web-chat/test_web.py` and `test_dates.py`
-- Tasks live in `/srv/hq/private/web/tasks.db` (backed up nightly). Dates: `fri 5pm`, `tmrw`, `next tue`, `12/3`, `in 3 days`, `jan 15`. `[[CS314H]]` or `#cs314h` sets the course.
+- Tasks live in `/srv/hq/private/web/tasks.db` (backed up nightly). Dates: `fri 5pm`, `tmrw`, `next tue`, `12/3`, `in 3 days`, `jan 15`. `CS314H`, `[[CS314H]]` or `#cs314h` sets the course; one already in use matches however it's typed (`cs 314h`).
 - Take them down: `sudo tailscale serve --https=443 --set-path=/chat off` (and `/tasks`)
 - Sign out everywhere: Element's device list shows each browser as "hq website".

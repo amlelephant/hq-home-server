@@ -25,6 +25,10 @@ cases = [
     ("meeting 2026-12-03 14:00", ("meeting", None, D(12, 3), "14:00")),
     ("may 5 study group", ("study group", None, D(5, 5, 2027), None)),
     ("what i may do", ("what i may do", None, None, None)),
+    ("CS314H read ch 4 fri", ("read ch 4", "CS314H", D(11, 27), None)),
+    ("lab report ugs303 tmrw 9pm", ("lab report", "UGS303", D(11, 23), "21:00")),
+    ("clean room 101", ("clean room 101", None, None, None)),
+    ("cs 314h quiz", ("cs 314h quiz", None, None, None)),
 ]
 bad = 0
 for text, want in cases:
@@ -38,4 +42,10 @@ assert tasks.parse("next tue", mon)[2] == D(12, 1), tasks.parse("next tue", mon)
 assert tasks.parse("tue", mon)[2] == D(11, 24)
 assert tasks.parse("mon", mon)[2] == D(11, 23)
 print("weekday rules ok")
+known = {"CS314H", "M408D"}
+assert tasks.parse("cs 314h quiz tmrw", now, known) == ("quiz", "CS314H", D(11, 23), None), tasks.parse("cs 314h quiz tmrw", now, known)
+assert tasks.parse("m408d hw", now, known)[:2] == ("hw", "M408D")
+assert tasks.parse("m 408d hw", now, known)[:2] == ("hw", "M408D")
+assert tasks.parse("read 100 pages", now, known)[1] is None
+print("known courses ok")
 sys.exit(bool(bad))
