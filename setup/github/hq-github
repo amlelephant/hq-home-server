@@ -47,6 +47,7 @@ INSTALLERS = [
     ("stacks/satisfactory/install.sh", "stacks/satisfactory/install.sh"),
     ("stacks/minecraft/", "stacks/minecraft/install.sh"),
     ("stacks/games/", "stacks/games/install.sh"),
+    ("stacks/drive/", "stacks/drive/install.sh"),
     ("setup/admin/", "setup/admin/install.sh"),
     ("setup/calendar/", "setup/calendar/install.sh"),
     ("setup/fitness/", "setup/fitness/install.sh"),

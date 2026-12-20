@@ -1,0 +1,134 @@
+#!/usr/bin/python3 -I
+"""Root, run by the drive installer. Turns /etc/hq-drive/places.conf into systemd mount units, one per place, each
+mounted at /srv/drive/<name>, so every place is a folder in the drive. A place taken off the list is unmounted and
+its unit removed. The data in a place is never touched: only mounts change.
+
+  local   a folder on hq (a bind mount)
+  nfs     a NAS's NFS export, host:/path
+  smb     a NAS's SMB share, //host/share, login in /etc/hq-drive/<name>.login
+"""
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+PLACES = Path("/etc/hq-drive/places.conf")
+UNITS = Path("/etc/systemd/system")
+ROOT = Path("/srv/drive")
+MARK = "# made by hq-drive-places"
+NAME = re.compile(r"[a-z][a-z0-9]{0,20}")  # no dashes: they'd need escaping in unit names
+
+
+def parse(text):
+    """[(name, where, kind)] from places.conf, or raises ValueError saying which line is wrong."""
+    places, seen = [], set()
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 3:
+            raise ValueError(f"line {number}: want three things, name where kind")
+        name, where, kind = parts
+        if not NAME.fullmatch(name):
+            raise ValueError(f"line {number}: the name should be lowercase letters and digits, starting with a letter")
+        if name in seen:
+            raise ValueError(f"line {number}: {name} is listed twice")
+        if kind == "local":
+            if not where.startswith("/") or ".." in where.split("/") or where.rstrip("/") in ("", "/srv/drive") \
+                    or where.startswith(("/srv/drive/", "/etc", "/proc", "/sys", "/dev", "/boot", "/run")):
+                raise ValueError(f"line {number}: {where} isn't a folder that can be shared")
+        elif kind == "nfs":
+            if not re.fullmatch(r"[A-Za-z0-9.-]+:/[A-Za-z0-9._/-]*", where) or "/.." in where:
+                raise ValueError(f"line {number}: an nfs place looks like host:/path")
+        elif kind == "smb":
+            if not re.fullmatch(r"//[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+", where) or "/.." in where:
+                raise ValueError(f"line {number}: an smb place looks like //host/share")
+        else:
+            raise ValueError(f"line {number}: the kind should be local, nfs or smb")
+        seen.add(name)
+        places.append((name, where, kind))
+    if not places:
+        raise ValueError("no places listed")
+    return places
+
+
+def unit(name, where, kind):
+    """(file name, text) of the mount unit for one place."""
+    at = ROOT / name
+    head = f"{MARK}\n[Unit]\nDescription=hq drive: {name} ({where})\n"
+    if kind == "local":
+        return f"srv-drive-{name}.mount", (
+            f"{head}RequiresMountsFor={where}\n\n[Mount]\nWhat={where}\nWhere={at}\nType=none\nOptions=bind\n\n"
+            "[Install]\nWantedBy=local-fs.target\n")
+    if kind == "nfs":
+        options = "_netdev,nofail,soft,timeo=150,retrans=3"
+        fs = "nfs"
+    else:
+        options = (f"_netdev,nofail,credentials=/etc/hq-drive/{name}.login,uid=1000,gid=1000,"
+                   "file_mode=0664,dir_mode=0775,vers=3.0")
+        fs = "cifs"
+    # nofail: if the NAS is off, hq still boots and the rest of the drive still works
+    return f"srv-drive-{name}.mount", (
+        f"{head}After=network-online.target\nWants=network-online.target\n\n"
+        f"[Mount]\nWhat={where}\nWhere={at}\nType={fs}\nOptions={options}\nTimeoutSec=30\n\n"
+        "[Install]\nWantedBy=remote-fs.target\n")
+
+
+def ours():
+    """Mount units this script made before."""
+    return {p.name for p in UNITS.glob("srv-drive-*.mount") if p.read_text().startswith(MARK)}
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True)
+
+
+def main():
+    try:
+        places = parse(PLACES.read_text())
+    except (OSError, ValueError) as e:
+        sys.exit(f"{PLACES}: {e}")
+    for name, where, kind in places:
+        if kind == "local" and not Path(where).is_dir():
+            sys.exit(f"{where} (place {name}) isn't a folder on hq")
+        if kind == "smb" and not Path(f"/etc/hq-drive/{name}.login").is_file():
+            sys.exit(f"place {name} needs its login in /etc/hq-drive/{name}.login (username=... and password=...)")
+    ROOT.mkdir(mode=0o755, exist_ok=True)
+    wanted = {}
+    for place in places:
+        file, text = unit(*place)
+        wanted[file] = text
+        (ROOT / place[0]).mkdir(mode=0o755, exist_ok=True)
+    for gone in ours() - set(wanted):  # taken off the list: unmount, nothing deleted from it
+        systemctl("disable", "--now", gone)
+        (UNITS / gone).unlink()
+        name = gone[len("srv-drive-"):-len(".mount")]
+        try:
+            (ROOT / name).rmdir()  # only if empty, which an unmounted mount point is
+        except OSError:
+            pass
+        print(f"  {name}: taken off the drive (its files weren't touched)")
+    changed = set()
+    for file, text in wanted.items():
+        path = UNITS / file
+        if not path.exists() or path.read_text() != text:
+            path.write_text(text)
+            changed.add(file)
+    systemctl("daemon-reload")
+    problems = 0
+    for name, where, kind in places:
+        file = f"srv-drive-{name}.mount"
+        systemctl("enable", file)
+        # remount only when its settings changed: a remount under someone's open file would fail
+        got = systemctl("restart" if file in changed else "start", file)
+        up = systemctl("is-active", file).stdout.strip() == "active"
+        print(f"  {name}: {where} ({kind}) {'mounted' if up else 'NOT mounted'}")
+        if not up:
+            problems += 1
+            print("   ", (got.stderr or "").strip()[-300:])
+    sys.exit(1 if problems else 0)
+
+
+if __name__ == "__main__":
+    main()

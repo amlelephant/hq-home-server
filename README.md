@@ -31,6 +31,9 @@ Satisfactory, 3 days for Minecraft).
 **Helpers that use Claude** (`setup/admin`, `setup/calendar`): a morning pass over my calendar, email and course
 due dates, run headless with a narrow tool allowlist. Every change it makes is recorded and can be undone.
 
+**Drive** (`stacks/drive/`): a network drive in File Explorer, served by Samba in a container over Tailscale.
+It's a set of places, each a folder in the drive, so a NAS later is one more line and one re-run.
+
 **Ops** (`setup/ops/`): nightly restic backups to a second disk, with a restore test on every run, plus status
 checks, a GPU power limit, and a heartbeat.
 

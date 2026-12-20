@@ -1,0 +1,27 @@
+# The hq drive (\\hq\drive in File Explorer). Install or apply changes: sudo bash /srv/hq/stacks/drive/install.sh
+# The port is bound to the Tailscale IP only. Never use 0.0.0.0: Docker bypasses ufw.
+name: drive
+
+services:
+  drive:
+    image: hq-drive:1
+    build: .
+    restart: unless-stopped
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN, FOWNER, DAC_OVERRIDE]  # smbd binds 445, then acts as aiden
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/run", "/tmp", "/var/cache/samba", "/var/log/samba"]
+    ports:
+      - "${HQ_IP:?run the drive installer}:445:445/tcp"
+    volumes:
+      - ./smb.conf:/etc/samba/smb.conf:ro
+      - /var/lib/hq-drive/samba:/var/lib/samba          # the login (password hash), root-only on the host
+      # every storage place is mounted on the host under /srv/drive/<name>; rslave so a NAS mounted later shows up
+      - type: bind
+        source: /srv/drive
+        target: /drive
+        bind:
+          propagation: rslave
+          create_host_path: false

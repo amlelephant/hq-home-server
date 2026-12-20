@@ -12,6 +12,8 @@
         description: "{{HOMEPAGE_VAR_HQ_IP}}, port 7777"
     - Minecraft:
         description: "{{HOMEPAGE_VAR_HQ_IP}} (Java, Paper)"
+    - Drive:
+        description: '\\{{HOMEPAGE_VAR_HQ_IP}}\drive in File Explorer'
     - Uptime Kuma:
         href: http://hq:3001
         siteMonitor: http://uptime-kuma:3001
