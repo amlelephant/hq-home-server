@@ -1,0 +1,132 @@
+/* hq: white page, black text, words instead of lights, no cards or icons.
+   Color is only for good/bad. */
+:root {
+  --page: #fff;
+  --text: #111;
+  --good: #487a5a;
+  --bad: #a65050;
+}
+
+/* night, 6pm to 8am Central (set by custom.js) */
+html[data-hq-dark] {
+  --page: #151515;
+  --text: #e4e4e4;
+  --good: #86b892;
+  --bad: #d98a8a;
+}
+html[data-hq-dark], html[data-hq-dark] body, html[data-hq-dark] #__next,
+html[data-hq-dark] #page_wrapper, html[data-hq-dark] #inner_wrapper { color-scheme: dark; }
+
+html, body, #__next, #page_wrapper, #inner_wrapper {
+  background: var(--page) !important;
+  color: var(--text);
+  color-scheme: light;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif !important;
+  letter-spacing: 0;
+}
+#inner_wrapper:focus { outline: none; }
+
+/* one narrow column */
+#inner_wrapper > div {
+  width: 100%;
+  max-width: 32rem;
+  padding: 18vh 1.5rem 3rem;
+}
+
+/* title */
+#information-widgets { margin: 0 0 3rem; padding: 0; }
+#information-widgets-right { display: none; }
+.information-widget-greeting span {
+  margin: 0;
+  color: var(--text) !important;
+  font-size: 2rem;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+/* rows */
+#layout-groups, #services { margin: 0; }
+.services-group { flex-basis: 100% !important; max-width: 100%; padding: 0 !important; }
+.service-card {
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--text) !important;
+  transition: none;
+}
+.service-title-text { padding: 0.75rem 5rem 0.75rem 0; border-radius: 0; }
+.service-name {
+  padding: 0;
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 400;
+  line-height: 1.5rem;
+}
+.service-description:empty { display: none; }
+.service-description { color: var(--text) !important; }
+a.service-title-text:hover .service-name,
+a.service-title-text:focus-visible .service-name {
+  text-decoration: underline;
+  text-underline-offset: 0.25em;
+}
+
+/* status: a plain word on the right, blank while loading */
+.service-tags { top: 0; bottom: 0; margin: 0; align-items: center; }
+.site-monitor-status { padding: 0; background: transparent !important; border-radius: 0; }
+.site-monitor-status > div {
+  color: transparent;
+  opacity: 1;
+  font-size: 0.875rem;
+  font-weight: 400;
+  text-transform: none;
+}
+.site-monitor-status > div[class*="emerald"] { color: var(--good); }
+.site-monitor-status > div[class*="rose"] { color: var(--bad); }
+
+/* System: a small heading, then plain label and value rows */
+.service[data-name="System"] { margin-top: 2.5rem; }
+.service[data-name="System"] .service-title-text { padding: 0 0 0.5rem; }
+.service[data-name="System"] .service-name { font-weight: 600; }
+.service-container .flex-row.justify-between {
+  margin: 0;
+  padding: 0.5rem 0;
+  border-radius: 0;
+  background: transparent;
+  animation: none;
+  font-size: 0.9375rem;
+  line-height: 1.5rem;
+}
+.service-container .font-thin { padding: 0; font-weight: 400; }
+.service-container .font-bold {
+  margin: 0;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.service-container .font-bold + .font-bold:not(:empty) { margin-left: 0.75rem; }
+.service-container .font-bold[class*="emerald"] { color: var(--good); }
+.service-container .font-bold[class*="rose"] { color: var(--bad); }
+
+/* no footer controls, no loading spinner */
+#footer, .animate-spin { display: none !important; }
+
+/* Satisfactory's on/off: a plain word on the right, like the status words */
+.service[data-name="Satisfactory"] .service-title-text { position: relative; }
+.hq-switch {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 0.25rem 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.875rem;
+  text-decoration: underline;
+  text-underline-offset: 0.25em;
+  cursor: pointer;
+}
+.hq-switch[data-state="on"] { color: var(--good); }
+.hq-switch:disabled { text-decoration: none; cursor: default; opacity: 0.6; }

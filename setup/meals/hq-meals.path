@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for meals the assistant was texted
+
+[Path]
+DirectoryNotEmpty=/srv/hq/shared/meals/in
+
+[Install]
+WantedBy=paths.target

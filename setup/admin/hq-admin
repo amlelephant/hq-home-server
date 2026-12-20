@@ -1,0 +1,249 @@
+#!/usr/bin/python3 -I
+"""The admin pass: reads calendars, Gmail, tasks and Canvas, and writes a report of the changes it proposes.
+Then a second run, the only one with calendar write tools, makes exactly those changes: right away while
+/srv/hq/data/admin/auto exists, otherwise when Aiden presses Apply on the report's page.
+
+Runs as amlelephant (where the Claude login lives) in Claude Code's restricted mode: no shell, file access only
+inside its own run folder, and only the read-only Google tools listed below. It can't change a calendar or send mail.
+The report goes to /srv/hq/shared/admin and shows on the website at /tasks/admin.
+"""
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+PROMPT = Path(os.environ.get("ADMIN_PROMPT", "/srv/hq/setup/admin/prompt.md"))
+APPLY_PROMPT = Path(os.environ.get("ADMIN_APPLY_PROMPT", "/srv/hq/setup/admin/prompt-apply.md"))
+REQUESTS = Path(os.environ.get("ADMIN_REQUESTS", "/srv/hq/shared/requests"))
+DATA = Path(os.environ.get("ADMIN_DATA", "/srv/hq/data/admin"))
+# while this file exists, every run applies its own report. Delete it to go back to pressing Apply.
+AUTO = DATA / "auto"
+TASKS = Path(os.environ.get("ADMIN_TASKS", "/srv/hq/shared/tasks/tasks.json"))
+CANVAS = Path(os.environ.get("ADMIN_CANVAS", "/srv/hq/shared/canvas.json"))
+REPORTS = Path(os.environ.get("ADMIN_REPORTS", "/srv/hq/shared/admin"))
+CLAUDE = os.environ.get("ADMIN_CLAUDE", "/home/amlelephant/.local/bin/claude")
+HOME = ZoneInfo("America/Chicago")
+READ_ONLY = [
+    "Read", "Glob", "Grep",
+    "mcp__claude_ai_Google_Calendar__list_calendars", "mcp__claude_ai_Google_Calendar__list_events",
+    "mcp__claude_ai_Google_Calendar__get_event", "mcp__claude_ai_Google_Calendar__search_events",
+    "mcp__claude_ai_Gmail__search_threads", "mcp__claude_ai_Gmail__get_thread",
+    "mcp__claude_ai_Gmail__get_message", "mcp__claude_ai_Gmail__list_labels",
+]
+# only for Apply, after Aiden pressed it
+WRITE = ["mcp__claude_ai_Google_Calendar__create_event", "mcp__claude_ai_Google_Calendar__update_event",
+         "mcp__claude_ai_Google_Calendar__delete_event"]
+NEVER = [
+    "Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
+    "mcp__claude_ai_Google_Calendar__create_event", "mcp__claude_ai_Google_Calendar__update_event",
+    "mcp__claude_ai_Google_Calendar__delete_event", "mcp__claude_ai_Google_Calendar__respond_to_event",
+    "mcp__claude_ai_Gmail__send_message", "mcp__claude_ai_Gmail__create_draft", "mcp__claude_ai_Gmail__reply",
+    "mcp__claude_ai_Gmail__forward", "mcp__claude_ai_Gmail__trash_message", "mcp__claude_ai_Gmail__trash_thread",
+]
+
+
+def age(path):
+    try:
+        fetched = json.loads(path.read_text()).get("fetched")
+        return f"at {dt.datetime.fromisoformat(fetched):%a %b %-d %-I:%M %p}" if fetched else "at an unknown time"
+    except (OSError, ValueError):
+        return "never (the file is missing)"
+
+
+def stamp(now):
+    return f"{now:%A %B %-d, %Y, %-I:%M %p}"
+
+
+def claude(prompt, allowed, files):
+    """One restricted run in a fresh folder holding only `files`. Returns (text, failed, refused tools)."""
+    with tempfile.TemporaryDirectory(prefix="hq-admin-") as work:
+        work = Path(work)
+        for source, name in files:
+            if source.exists():
+                shutil.copyfile(source, work / name)
+        never = [t for t in NEVER if t not in allowed]
+        try:
+            run = subprocess.run(
+                [CLAUDE, "-p", prompt, "--model", "opus", "--restricted", "--no-session-persistence",
+                 "--output-format", "json", "--allowedTools", *allowed, "--disallowedTools", *never],
+                cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1500)
+            result = json.loads(run.stdout or "{}")
+        except subprocess.TimeoutExpired:
+            result = {"is_error": True, "result": "It took over 25 minutes and was stopped."}
+        except ValueError:
+            result = {"is_error": True, "result": "It returned something unreadable."}
+    text = str(result.get("result") or "").strip() or "It returned nothing."
+    denied = sorted({d.get("tool_name", "?") for d in result.get("permission_denials") or []})
+    if denied:
+        text += "\n\n## Blocked\nIt tried to use, and was refused: " + ", ".join(denied)
+    failed = bool(result.get("is_error"))
+    if failed:
+        text = "## The run failed\n" + text
+    return text, failed, denied
+
+
+# a run right after hq boots can start before the internet is up: then Claude starts without the Google connectors
+# and reports on nothing. So it waits for them first.
+NEEDED = ("claude.ai Google Calendar", "claude.ai Gmail")
+WAIT = float(os.environ.get("ADMIN_WAIT", "600"))
+
+
+def connectors_ready():
+    """Calendar and Gmail show as connected, checked every 30 seconds for up to WAIT seconds."""
+    until = time.monotonic() + WAIT
+    while True:
+        try:
+            out = subprocess.run([CLAUDE, "mcp", "list"], stdin=subprocess.DEVNULL, capture_output=True,
+                                 text=True, timeout=120).stdout
+        except (subprocess.TimeoutExpired, OSError):
+            out = ""
+        lines = out.splitlines()
+        if all(any(line.startswith(name + ":") and "Connected" in line for line in lines) for name in NEEDED):
+            return True
+        if time.monotonic() + 30 > until:
+            return False
+        time.sleep(min(30, max(1, WAIT / 20)))
+
+
+def save(path, text):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text + "\n")
+    tmp.chmod(0o644)
+    tmp.replace(path)
+
+
+def report():
+    now = dt.datetime.now(HOME)
+    REPORTS.mkdir(mode=0o755, parents=True, exist_ok=True)
+    started = time.monotonic()
+    if not connectors_ready():
+        print("admin report skipped: Google Calendar or Gmail not reachable", flush=True)
+        return False  # no report: a report with no calendar or mail in it is worse than none. systemd tries again
+    prompt = PROMPT.read_text().format(now=stamp(now), canvas_age=age(CANVAS))
+    text, failed, denied = claude(prompt, READ_ONLY, [(DATA / "policies.md", "policies.md"), (DATA / "state.md", "state.md"),
+                                                      (TASKS, "tasks.json"), (CANVAS, "canvas.json")])
+    name = f"{now:%Y-%m-%d-%H%M}"
+    save(REPORTS / f"{name}.md", text)
+    for old in sorted(REPORTS.glob("[0-9]*.md"))[:-120]:
+        old.unlink()
+    # the journal gets the outcome, never the report
+    print(f"admin report written: {'failed' if failed else 'ok'}, {len(denied)} refused, "
+          f"{time.monotonic() - started:.0f}s", flush=True)
+    if failed:
+        return False
+    return apply(name) if AUTO.exists() else True
+
+
+def changes_in(text):
+    """The "Proposed calendar changes" section, or "" if it proposes none."""
+    m = re.search(r"^## Proposed calendar changes[ \t]*\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+    body = m[1].strip() if m else ""
+    return "" if not re.search(r"^\s*\d+\.", body, re.M) else body
+
+
+def apply(name):
+    """Makes the changes in report `name`, once. Returns False if it failed."""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}-\d{4}", name):
+        return False
+    source, done, busy = REPORTS / f"{name}.md", REPORTS / f"{name}.applied.md", REPORTS / f"{name}.applying"
+    if not source.exists() or done.exists() or busy.exists():
+        return True  # already applied, or being applied: never twice
+    busy.touch(mode=0o644)
+    try:
+        changes = changes_in(source.read_text())
+        now = dt.datetime.now(HOME)
+        written = dt.datetime.strptime(name, "%Y-%m-%d-%H%M").replace(tzinfo=HOME)
+        if not changes:
+            text, failed = "Nothing to apply: the report proposes no changes.", False
+        else:
+            prompt = APPLY_PROMPT.read_text().format(now=stamp(now), written=stamp(written), changes=changes)
+            text, failed, _ = claude(prompt, READ_ONLY[:3] + [t for t in READ_ONLY if "Calendar" in t] + WRITE,
+                                     [(DATA / "policies.md", "policies.md"), (DATA / "state.md", "state.md")])
+        text, record = split_undo(text)
+        if record and not failed:
+            save(REPORTS / f"{name}.undo.json", record)
+        save(done, f"Applied {now:%a %b %-d, %-I:%M %p}\n\n" + text)
+    finally:
+        busy.unlink(missing_ok=True)
+    print(f"admin apply: {'failed' if failed else 'ok'}", flush=True)
+    return not failed
+
+
+UNDO_PROMPT = APPLY_PROMPT.with_name("prompt-undo.md")
+
+
+def split_undo(text):
+    """(what he reads, the undo list as JSON text or None). The list is checked, never trusted blindly."""
+    head, marker, tail = text.rpartition("UNDO:")
+    if not marker:
+        return text, None
+    start, end = tail.find("["), tail.rfind("]")
+    try:
+        items = json.loads(tail[start:end + 1]) if start >= 0 else None
+    except ValueError:
+        items = None
+    if not isinstance(items, list) or not all(isinstance(i, dict) and i.get("did") in ("created", "moved", "deleted")
+                                              and isinstance(i.get("calendar"), str) for i in items):
+        return head.rstrip(), None
+    return head.rstrip(), json.dumps(items, indent=1) if items else None
+
+
+def undo(name):
+    """Reverses the changes report `name` applied, once. Returns False if it failed."""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}-\d{4}", name):
+        return False
+    record, done, busy = REPORTS / f"{name}.undo.json", REPORTS / f"{name}.undone.md", REPORTS / f"{name}.undoing"
+    if not record.exists() or done.exists() or busy.exists():
+        return True
+    busy.touch(mode=0o644)
+    try:
+        now = dt.datetime.now(HOME)
+        written = dt.datetime.strptime(name, "%Y-%m-%d-%H%M").replace(tzinfo=HOME)
+        prompt = UNDO_PROMPT.read_text().format(now=stamp(now), written=stamp(written), undo=record.read_text()[:20000])
+        text, failed, _ = claude(prompt, READ_ONLY[:3] + [t for t in READ_ONLY if "Calendar" in t] + WRITE,
+                                 [(DATA / "state.md", "state.md")])
+        save(done, f"Undone {now:%a %b %-d, %-I:%M %p}\n\n" + text)
+    finally:
+        busy.unlink(missing_ok=True)
+    print(f"admin undo: {'failed' if failed else 'ok'}", flush=True)
+    return not failed
+
+
+def requests():
+    """Runs what the tasks page asked for: "run", or "apply-<report name>". Each request is taken once."""
+    ok = True
+    for request in sorted(REQUESTS.glob("*")):
+        if not request.is_file() or request.is_symlink():
+            continue
+        name = request.name
+        request.unlink()  # taken before running, so a crash can't make it run twice
+        if name == "run":
+            marker = REPORTS / ".running"
+            marker.touch(mode=0o644)
+            try:
+                ok = report() and ok
+            finally:
+                marker.unlink(missing_ok=True)
+        elif name.startswith("apply-"):
+            ok = apply(name[6:]) and ok
+        elif name.startswith("undo-"):
+            ok = undo(name[5:]) and ok
+    return ok
+
+
+def main():
+    if sys.argv[1:] == ["--requests"]:
+        sys.exit(0 if requests() else 1)
+    sys.exit(0 if report() else 1)
+
+
+if __name__ == "__main__":
+    main()

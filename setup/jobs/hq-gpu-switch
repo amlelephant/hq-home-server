@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Root, started by hq-gpu-switch.path when hq-job asks: "pause" stops the assistant's model so a job can use the graphics card,
+# "resume" starts it again. Reads exactly one word from a folder only Aiden can write to. Anything else is thrown away.
+# --guard (every 10 minutes): if the model is paused but no job is running, a job died: bring the assistant back.
+# Root only reads in /srv/hq/shared; it writes only its own status file.
+set -euo pipefail
+WANT=/srv/hq/shared/gpu/want
+STATUS=/var/lib/hq-status/gpu.json
+CHAT=(docker compose -f /opt/hq/chat/compose.yaml)
+
+if [ "${1:-}" = --guard ]; then
+  python3 -I - <<'PY' || exit 0
+import json, os, sys
+from pathlib import Path
+try:
+    if not json.loads(Path("/var/lib/hq-status/gpu.json").read_text()).get("paused"):
+        sys.exit(1)
+except (OSError, ValueError):
+    sys.exit(1)
+for p in Path("/srv/hq/shared/jobs").glob("*.json"):
+    try:
+        job = json.loads(p.read_text())
+        if job.get("gpu") and job.get("state") in ("pausing chat", "running") and job.get("pid"):
+            os.kill(int(job["pid"]), 0)
+            sys.exit(1)  # a live job has it
+    except (OSError, ValueError, TypeError):
+        continue
+PY
+  word=resume
+  echo "gpu: no job holds it, bringing the assistant back"
+else
+  [ -e "$WANT" ] || exit 0
+  if [ -L "$WANT" ] || [ ! -f "$WANT" ]; then rm -f -- "$WANT"; exit 0; fi
+  word=$(head -c 8 -- "$WANT" | tr -dc 'a-z')
+fi
+case "$word" in
+  pause)  "${CHAT[@]}" stop model; paused=true ;;
+  resume) "${CHAT[@]}" start model; paused=false ;;
+  *)      rm -f -- "$WANT"; exit 0 ;;
+esac
+printf '{"paused": %s, "at": %s}' "$paused" "$(date +%s)" > "$STATUS.tmp"
+chmod 644 "$STATUS.tmp"; mv "$STATUS.tmp" "$STATUS"
+[ "${1:-}" = --guard ] || rm -f -- "$WANT"   # last, so hq-job sees the new state before its request is gone
+echo "gpu: $word"

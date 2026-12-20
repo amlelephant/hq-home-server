@@ -1,0 +1,18 @@
+title: hq
+favicon: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext x='16' y='23' text-anchor='middle' font-family='sans-serif' font-size='20' fill='%23111'%3Ehq%3C/text%3E%3C/svg%3E"
+theme: light
+color: white
+headerStyle: clean
+statusStyle: basic      # words, not dots
+target: _self
+hideVersion: true
+disableUpdateCheck: true
+disableIndexing: true
+disableCollapse: true
+quicklaunch:
+  disabled: true
+layout:
+  - Services:
+      header: false
+  - System:
+      header: false

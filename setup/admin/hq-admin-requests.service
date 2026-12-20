@@ -1,0 +1,15 @@
+[Unit]
+Description=Admin pass: Run now and Apply, as asked from the admin page
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=amlelephant
+Group=amlelephant
+Environment=HOME=/home/amlelephant
+ExecStart=/usr/local/bin/hq-admin --requests
+TimeoutStartSec=60min
+NoNewPrivileges=yes
+PrivateTmp=yes
+Nice=5

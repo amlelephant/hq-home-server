@@ -1,0 +1,187 @@
+#!/usr/bin/python3 -I
+"""Estimates a meal Aiden texted the assistant, with Claude, so it can go in his food log.
+
+  /srv/hq/shared/meals/in/<id>.json    from the assistant: {"food": only the food and drink words, "sent": time}
+  /srv/hq/shared/meals/out/<id>.json   for the assistant: {"status": "ok"|"failed", "items": [{name, kcal, protein, carbs, fat}], "unsure"}
+
+Only the food words go to Claude (Aiden allowed this: "meal words"), never his name, weight, totals or the chat.
+Claude runs with no tools at all, in an empty folder, and only answers from what it knows. Started by hq-meals.path
+when a request arrives. Runs as amlelephant (where the Claude login lives). The journal gets outcomes, never words.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+FOLDER = Path(os.environ.get("MEALS_FOLDER", "/srv/hq/shared/meals"))
+PROMPT = Path(os.environ.get("MEALS_PROMPT", "/srv/hq/setup/meals/prompt.md"))
+CLAUDE = os.environ.get("MEALS_CLAUDE", "/home/amlelephant/.local/bin/claude")
+PRESETS = Path(os.environ.get("MEALS_PRESETS", "/srv/hq/setup/meals/presets.json"))
+# UT's public dining menus with each item's nutrition. Fetched by this script, never by Claude, and nothing is sent
+MENU_FEED = os.environ.get("MEALS_MENU", "https://hf-foodpro.austin.utexas.edu/foodpro/data_all_endpoint.php?menu=1")
+HALLS = {"Kins Dining": r"\bkins(?:olving)?\b", "J2 Dining": r"\b(?:j2|jester)\b", "JCL Dining": r"\bjcl\b"}
+ANY_HALL = r"\b(?:dining hall|d-?hall|the dining)\b"
+NUTRIENTS = {"Cals": "kcal", "Prot": "protein", "Carb": "carbs", "Fat-T": "fat"}
+JOB = re.compile(r"[0-9a-f]{16}")
+NEVER = ["Bash", "Edit", "Write", "Read", "NotebookEdit", "WebFetch", "WebSearch", "Glob", "Grep", "Task", "Agent"]
+LIMITS = {"kcal": 5000, "protein": 400, "carbs": 800, "fat": 400}  # one item; anything past this is a mistake
+
+
+def parse(text):
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("no JSON")
+    got = json.loads(text[start:end + 1], strict=False)
+    items = []
+    for item in (got.get("items") or [])[:12]:
+        name = " ".join(str(item.get("name", "")).split())[:80]
+        values = {k: item.get(k) for k in LIMITS}
+        if not name or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= LIMITS[k]
+                               for k, v in values.items()):
+            raise ValueError("bad item")
+        items.append({"name": name, **{k: round(float(v)) for k, v in values.items()}})
+    return items, " ".join(str(got.get("unsure") or "").split())[:120]
+
+
+def presets():
+    try:
+        rows = json.loads(PRESETS.read_text())
+        return [r for r in rows if isinstance(r, dict) and r.get("name") and all(isinstance(r.get(k), (int, float)) for k in LIMITS)]
+    except (OSError, ValueError):
+        return []
+
+
+def preset_only(food, known):
+    """The whole text is one preset ("full shake", "had my basic shake"): his own numbers, no Claude."""
+    plain = re.sub(r"\b(?:i|had|drank|just|my|a|an|the|one|1|for|breakfast|lunch|dinner|snack|post|pre|workout)\b", " ",
+                   food.lower())
+    plain = " ".join(re.sub(r"[^a-z0-9+ ]", " ", plain).split())
+    for r in known:
+        if plain in [" ".join(re.sub(r"\b(?:my|a)\b", " ", say.lower()).split()) for say in [r["name"], *r.get("says", [])]]:
+            return [{"name": r["name"].lower(), **{k: round(r[k]) for k in LIMITS}}]
+    return None
+
+
+def menu(food, date):
+    """The dining hall menu he named, for that day, as lines of item: nutrition per serving. "" if none or unreachable."""
+    halls = [name for name, pattern in HALLS.items() if re.search(pattern, food, re.I)]
+    if not halls and re.search(ANY_HALL, food, re.I):
+        halls = list(HALLS)
+    if not halls:
+        return ""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(MENU_FEED, headers={"User-Agent": "Mozilla/5.0"}), timeout=30) as r:
+            data = json.loads(r.read(8_000_000))
+        day = data["days"][f"{date[5:7]}/{date[8:10]}/{date[:4]}"]
+        recipes = data["data_object"]["recipes_data"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return "(the dining menu couldn't be reached, or doesn't cover that day)"
+    meal = re.search(r"\b(breakfast|brunch|lunch|dinner)\b", food, re.I)
+    lines = []
+    for place in day.get("locations", []):
+        if place.get("locationName") not in halls:
+            continue
+        seen = set()
+        for sitting in place.get("meals", []):
+            if meal and meal[1].lower() not in sitting.get("mealName", "").lower():
+                continue
+            for item in sitting.get("recipes", []):
+                r = recipes.get(item.get("number") or "")
+                if not r or r["number"] in seen:
+                    continue
+                seen.add(r["number"])
+                got = {NUTRIENTS[n["name"]]: n["value"] for n in r.get("nutrients", []) if n.get("name") in NUTRIENTS}
+                try:
+                    values = ", ".join(f"{round(float(got[k]))}{'' if k == 'kcal' else 'g'} {k}" for k in ("kcal", "protein", "carbs", "fat"))
+                except (KeyError, ValueError):
+                    continue
+                lines.append(f"{place['locationName']}, {sitting.get('mealName', '')}: {r['name']} "
+                             f"(per {r.get('portionSize', '1')} {r.get('portionUnit', 'serving')}): {values}")
+    return "\n".join(lines[:400]) or "(nothing on that menu for that day)"
+
+
+def run(food, date=""):
+    known = presets()
+    quick = preset_only(food, known)
+    if quick:
+        return quick, ""
+    with tempfile.TemporaryDirectory(prefix="hq-meals-") as work:
+        found = menu(food, date) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date or "") else ""
+        prompt = PROMPT.read_text().format(
+            food=food.replace('"', "'"),
+            presets="\n".join(f"- {r['name']} ({r.get('what', '')}): {r['kcal']} kcal, {r['protein']}g protein, "
+                              f"{r['carbs']}g carbs, {r['fat']}g fat. He calls it: {', '.join(r.get('says', []))}" for r in known)
+                    or "(none)",
+            menu=(f"He ate at a UT dining hall. That day's menu there, from UT's own nutrition data (per serving as "
+                  f"listed). Match what he ate to these items and use their numbers, scaled to how much he had; if "
+                  f"he had something not listed, estimate it:\n{found}\n") if found else "")
+        done = subprocess.run(
+            # no built-in tools, no MCP servers (no calendar, no email): it can only answer
+            [CLAUDE, "-p", prompt, "--model", "sonnet", "--restricted", "--no-session-persistence", "--output-format", "json",
+             "--tools", "", "--strict-mcp-config", "--disallowedTools", *NEVER],
+            cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+    result = json.loads(done.stdout or "{}")
+    if result.get("is_error"):
+        raise ValueError("claude failed")
+    items, unsure = parse(str(result.get("result") or ""))
+    for item in items:  # a preset's numbers are his, not Claude's
+        for r in known:
+            if r["name"].lower() in item["name"].lower():
+                item.update({k: round(r[k]) for k in LIMITS})
+    return items, unsure
+
+
+def save(job, data):
+    out = FOLDER / "out"
+    tmp = out / f".{job}.tmp"
+    tmp.write_text(json.dumps(data))
+    tmp.chmod(0o640)  # the assistant reads it through the folder's group
+    tmp.replace(out / f"{job}.json")
+    for old in out.glob("*.json"):
+        if time.time() - old.stat().st_mtime > 2 * 86400:
+            old.unlink(missing_ok=True)
+
+
+def one(path):
+    job = path.stem
+    try:
+        job_data = json.loads(path.read_text()[:3000])
+        food = " ".join(str(job_data["food"]).split())[:300]
+        date = str(job_data.get("date") or "")[:10]
+    except (OSError, ValueError, KeyError, TypeError):
+        food, date = "", ""
+    path.unlink(missing_ok=True)  # taken: never done twice
+    started = time.monotonic()
+    try:
+        if not food:
+            raise ValueError("no food")
+        items, unsure = run(food, date)
+        data = {"status": "ok" if items else "failed", "items": items, "unsure": unsure}
+    except (ValueError, subprocess.TimeoutExpired, OSError) as error:
+        data = {"status": "failed", "items": [], "unsure": ""}
+        print("meal estimate failed:", type(error).__name__, flush=True)
+    save(job, data)
+    print(f"meal estimate: {data['status']}, {time.monotonic() - started:.0f}s", flush=True)
+
+
+def main():
+    inbox = FOLDER / "in"
+    for _ in range(6):
+        for path in sorted(inbox.glob("*.json")):
+            if JOB.fullmatch(path.stem):
+                one(path)
+        for stray in inbox.iterdir():
+            if time.time() - stray.stat().st_mtime > 600 or not (JOB.fullmatch(stray.stem) or stray.name.startswith(".")):
+                stray.unlink(missing_ok=True)
+        if not any(inbox.iterdir()):
+            return
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

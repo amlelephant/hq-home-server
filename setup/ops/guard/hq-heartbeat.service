@@ -1,0 +1,12 @@
+[Unit]
+Description=I'm-alive ping
+Wants=network-online.target
+After=network-online.target tailscaled.service
+ConditionPathExists=/etc/hq-guard/ping-url
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=url:/etc/hq-guard/ping-url
+ExecStart=/usr/local/sbin/hq-heartbeat
+TimeoutStartSec=60

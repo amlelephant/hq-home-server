@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for calendar requests from the assistant
+
+[Path]
+DirectoryNotEmpty=/srv/hq/shared/calendar/in
+
+[Install]
+WantedBy=paths.target

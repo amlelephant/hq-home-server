@@ -1,0 +1,171 @@
+#!/usr/bin/python3 -I
+"""Nightly restic backup of hq to the media HDD, plus a restore test every run.
+
+Runs as root. Details (which can include private file names) go only to a root-only log;
+the journal and the dashboard just get ok or failed.
+"""
+import hashlib, json, os, secrets, shutil, sqlite3, stat, subprocess, sys, time, urllib.parse
+from pathlib import Path
+
+MOUNT = Path("/srv/media")
+REPO = MOUNT / "backups/restic"
+PASSWORD = Path("/etc/hq-backup/password")
+STATE = Path("/var/lib/hq-backup")
+CACHE = Path("/var/cache/hq-backup")
+LOG = Path("/var/log/hq-backup.log")
+HQ = Path("/srv/hq")
+VOLUMES = Path("/var/lib/docker/volumes")
+SOURCES = [HQ, VOLUMES, Path("/etc"),
+           Path("/home/amlelephant/.claude/projects/-home-amlelephant/memory"),
+           Path("/home/amlelephant/.ssh/authorized_keys"),
+           Path("/srv/projects"), Path("/srv/data")]  # the project lab: clones (uncommitted work too) and data
+# rebuilt from requirements, never worth a backup
+SKIP_ALWAYS = ("/srv/projects/**/.venv", "/srv/projects/**/node_modules", "**/__pycache__")
+SKIPPED_PARTS = {"__pycache__"}  # the one rule above that can match inside /srv/hq, which the restore test checks
+SQLITE_SIDE_FILES = ("", "-wal", "-shm", "-journal")
+
+
+def log(message):
+    with open(LOG, "a") as f:
+        f.write(f"{time.strftime('%F %T')} {message}\n")
+
+
+def restic(*args):
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root",
+           "RESTIC_REPOSITORY": str(REPO), "RESTIC_PASSWORD_FILE": str(PASSWORD),
+           "RESTIC_CACHE_DIR": str(CACHE)}
+    with open(LOG, "a") as f:
+        subprocess.run(["/usr/bin/restic", *map(str, args)], env=env, check=True,
+                       stdout=f, stderr=f)
+
+
+def regular_files(top):
+    """Regular files only. Never follows symlinks or opens devices and pipes."""
+    for folder, _, names in os.walk(top):
+        for name in names:
+            p = Path(folder, name)
+            try:
+                if stat.S_ISREG(p.lstat().st_mode):
+                    yield p
+            except FileNotFoundError:
+                pass
+
+
+def is_sqlite(p):
+    try:
+        with os.fdopen(os.open(p, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+            return f.read(16) == b"SQLite format 3\x00"
+    except FileNotFoundError:
+        return False
+
+
+def snapshot_databases(staging):
+    """A live database can't be copied as a file, so take a consistent copy of each."""
+    found = [p for top in (HQ, VOLUMES) for p in regular_files(top) if is_sqlite(p)]
+    for p in found:
+        out = staging / "db" / p.relative_to("/")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        src = sqlite3.connect(f"file:{urllib.parse.quote(str(p))}?mode=ro", uri=True, timeout=30)
+        dst = sqlite3.connect(out)
+        try:
+            src.backup(dst)
+        finally:
+            src.close()
+            dst.close()
+    return found
+
+
+def glob_escape(path):
+    return "".join("\\" + c if c in "\\*?[" else c for c in path).replace("$", "$$")
+
+
+def digest(p):
+    with open(p, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def restore_test(staging, started, skip):
+    target = STATE / "restore-test"
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(mode=0o700)
+    try:
+        restic("restore", "latest", "--host", "hq", "--target", target,
+               "--include", staging, "--include", HQ)
+        checked = 0
+        for top in (staging, HQ):
+            for p in regular_files(top):
+                if str(p) in skip or SKIPPED_PARTS & set(p.parts):
+                    continue  # never backed up, so never restored
+                if top == HQ and p.lstat().st_ctime >= started:
+                    continue  # changed while the backup ran
+                copy = target / p.relative_to("/")
+                if not copy.is_file() or digest(copy) != digest(p):
+                    log(f"restore mismatch: {p}")
+                    raise RuntimeError("restored file differs")
+                if top == staging and p.name != "canary":
+                    db = sqlite3.connect(copy)
+                    try:
+                        if db.execute("pragma integrity_check").fetchone()[0] != "ok":
+                            raise RuntimeError("restored database is damaged")
+                    finally:
+                        db.close()
+                checked += 1
+        return checked
+    finally:
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def save_result(**values):
+    tmp = STATE / "result.tmp"
+    tmp.write_text(json.dumps(values))
+    tmp.replace(STATE / "result.json")
+
+
+def main():
+    os.umask(0o077)
+    for d in (STATE, CACHE):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staging = STATE / "staging"
+    stage, started = "checks", time.time()
+    try:
+        if not os.path.ismount(MOUNT):
+            raise RuntimeError("media drive is not mounted")
+        if not (REPO / "config").is_file():
+            raise RuntimeError("backup repository is missing")
+
+        stage = "database copies"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir()
+        (staging / "canary").write_text(secrets.token_hex(32))
+        databases = snapshot_databases(staging)
+        skip = {f"{p}{end}" for p in databases for end in SQLITE_SIDE_FILES}
+        exclude = STATE / "exclude"
+        exclude.write_text("".join(glob_escape(p) + "\n" for p in sorted(skip)) + "".join(s + "\n" for s in SKIP_ALWAYS))
+
+        stage = "backup"
+        started = time.time()
+        restic("unlock")  # clears only stale locks, e.g. after a power cut
+        restic("backup", "--host", "hq", "--one-file-system", "--exclude-caches",
+               "--exclude-file", exclude, staging, *[p for p in SOURCES if p.exists()])
+
+        stage = "restore test"
+        checked = restore_test(staging, started, skip)
+
+        stage = "cleanup"
+        restic("forget", "--host", "hq", "--group-by", "host", "--keep-daily", "7",
+               "--keep-weekly", "4", "--keep-monthly", "6", "--prune")
+        restic("check")
+    except Exception as e:
+        log(f"FAILED at {stage}: {e!r}")
+        save_result(ok=False, time=time.time(), stage=stage)
+        print(f"backup FAILED at: {stage} (details: sudo tail -30 {LOG})")
+        return 1
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    save_result(ok=True, time=time.time())
+    print(f"backup ok: {len(databases)} databases, {checked} files restored and matched")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

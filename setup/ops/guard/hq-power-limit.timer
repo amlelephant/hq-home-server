@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply the CPU power limit at boot and keep it applied
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

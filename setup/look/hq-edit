@@ -1,0 +1,104 @@
+#!/usr/bin/python3 -I
+"""Applies a file change Aiden approved in chat ("yes" to the assistant's proposal). One JSON per change in IN:
+  {"path": "/srv/hq/...", "old": "exact text, once in the file", "new": "replacement", "sent": 1700000000}
+old "" with a file that doesn't exist yet creates it. Answers in OUT/<same name> with {"status", "reply"}.
+
+It trusts nothing from the assistant: the path has to be under ROOTS, not a dotfile or a secret, not in the private or
+handoff folders, and the old text must still be there exactly once. A copy of the file from before goes to
+BACKUPS first. Runs as Aiden (never root), so root's files can't be changed at all. No contents are logged.
+"""
+import importlib.machinery
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+IN = Path(os.environ.get("EDIT_IN", "/srv/hq/shared/edits/in"))
+OUT = Path(os.environ.get("EDIT_OUT", "/srv/hq/shared/edits/out"))
+BACKUPS = Path(os.environ.get("EDIT_BACKUPS", "/var/lib/hq-edit/backups"))
+ROOTS = [r for r in os.environ.get("EDIT_ROOTS", "/srv/hq:/home/amlelephant:/srv/media").split(":") if r]
+NEVER = [r for r in os.environ.get("EDIT_NEVER", "/srv/hq/private:/srv/hq/shared").split(":") if r]
+LOOK = os.environ.get("EDIT_LOOK", "/usr/local/bin/hq-look")
+OLDEST, BIGGEST, MOST_LINES = 3600, 1_000_000, 80
+secret = importlib.machinery.SourceFileLoader("look", LOOK).load_module().secret
+
+
+class No(Exception):
+    pass
+
+
+def check(raw):
+    if not isinstance(raw, str) or not raw.startswith("/") or "\0" in raw or len(raw) > 1000:
+        raise No("that path isn't a full path")
+    path = os.path.realpath(raw)
+    if not any(path.startswith(r + "/") for r in ROOTS):
+        raise No("that's outside what i'm allowed to change")
+    if any(path == n or path.startswith(n + "/") for n in NEVER):
+        raise No("that folder is off limits for changes")
+    if any(part.startswith(".") for part in path.split("/")) or secret(path):
+        raise No("hidden files and secrets are off limits for changes")
+    return Path(path)
+
+
+def apply(job):
+    path, old, new = check(job.get("path")), job.get("old"), job.get("new")
+    if not isinstance(old, str) or not isinstance(new, str) or len(old) > 40000 or len(new) > 40000:
+        raise No("the change didn't make sense")
+    if not isinstance(job.get("sent"), (int, float)) or time.time() - job["sent"] > OLDEST:
+        raise No("that approval is too old, so i left it")
+    if len(old.splitlines()) > MOST_LINES or len(new.splitlines()) > MOST_LINES:
+        raise No("that change is too big for me to make in one go")
+    if old == "" and not path.exists():
+        if not path.parent.is_dir():
+            raise No("that folder doesn't exist")
+        text, mode = None, 0o644
+    else:
+        if not path.is_file() or path.is_symlink():
+            raise No("that isn't a plain file")
+        if path.stat().st_size > BIGGEST:
+            raise No("that file is too big")
+        data = path.read_bytes()
+        if b"\0" in data[:8000]:
+            raise No("that isn't a text file")
+        text, mode = data.decode("utf-8"), path.stat().st_mode & 0o7777
+        if not old or text.count(old) != 1:
+            raise No("the file changed since i looked, so i left it alone" if old else "the change didn't make sense")
+    backup = BACKUPS / time.strftime("%Y%m%d-%H%M%S") / path.relative_to("/")
+    if text is not None:
+        backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backup.write_bytes(data)
+    after = new if text is None else text.replace(old, new, 1)
+    part = path.with_name(f".{path.name}.hq-edit")
+    with open(part, "w", encoding="utf-8") as f:
+        f.write(after)
+        os.fchmod(f.fileno(), mode)
+    os.replace(part, path)
+    return f"done. {path} is changed" + (f", and the old copy is saved in {backup}" if text is not None else " (new file)")
+
+
+def main():
+    for job_file in sorted(IN.glob("[0-9a-f]*.json")):
+        name = job_file.name
+        if not re.fullmatch(r"[0-9a-f]{16}\.json", name):
+            job_file.unlink(missing_ok=True)
+            continue
+        try:
+            reply, status = apply(json.loads(job_file.read_text())), "ok"
+        except No as problem:
+            reply, status = str(problem), "refused"
+        except (OSError, ValueError, UnicodeError):
+            reply, status = "i couldn't change that file (it may belong to root, or not be text)", "failed"
+        job_file.unlink(missing_ok=True)
+        part = OUT / f".{name}.part"
+        with open(part, "w") as f:
+            json.dump({"status": status, "reply": reply}, f)
+            os.fchmod(f.fileno(), 0o640)
+        part.replace(OUT / name)
+        print("edit", status, flush=True)  # the outcome only, never the path or text
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

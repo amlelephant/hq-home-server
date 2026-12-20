@@ -1,0 +1,13 @@
+[Unit]
+Description=hq dashboard status
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-status
+TimeoutStartSec=40
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/hq-status
+LogLevelMax=notice

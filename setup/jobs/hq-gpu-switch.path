@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for hq-job asking to pause or bring back the assistant's model
+
+[Path]
+PathExists=/srv/hq/shared/gpu/want
+MakeDirectory=no
+
+[Install]
+WantedBy=paths.target

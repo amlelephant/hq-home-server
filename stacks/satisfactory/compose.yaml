@@ -1,0 +1,27 @@
+# Satisfactory dedicated server. Install or apply changes: sudo bash /srv/hq/stacks/satisfactory/install.sh
+# Ports are bound to the Tailscale IP only. Never use 0.0.0.0: Docker bypasses ufw.
+name: satisfactory
+
+services:
+  satisfactory:
+    image: wolveix/satisfactory-server:latest
+    restart: unless-stopped
+    user: "1000:1000"            # whole container unprivileged (README: fine when host uid is 1000)
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 60s       # time to finish a save on shutdown
+    ports:
+      - "${HQ_IP:?run the satisfactory installer}:7777:7777/udp"
+      - "${HQ_IP}:7777:7777/tcp"
+      - "${HQ_IP}:8888:8888/tcp"
+    environment:
+      MAXPLAYERS: "4"
+      PUID: "1000"
+      PGID: "1000"
+      STEAMBETA: "false"
+    mem_limit: 10g               # keeps a big factory from starving the assistant; raise later if needed
+    mem_reservation: 4g
+    volumes:
+      # ~8 GB of game files: re-downloadable, so kept out of the backups
+      - /var/lib/satisfactory:/config
+      # saves, blueprints, server settings: inside /srv/hq so the nightly restic backup keeps them
+      - /srv/hq/data/satisfactory/saved:/config/saved

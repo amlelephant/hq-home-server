@@ -1,0 +1,179 @@
+#!/usr/bin/python3 -I
+"""Run a long project job on hq (training your models, anything slow), one at a time, and the assistant texts you when it's done.
+
+  hq-job run [--gpu] [--name NAME] [--log FILE] -- COMMAND...   start it in the background, in the folder you're in
+  hq-job list                                      recent jobs and how they went
+  hq-job log ID                                    its output so far
+  hq-job stop ID                                   stop it
+
+--gpu: the graphics card only fits one big thing, so the assistant's model is paused while the job runs, and comes back after
+(she says she's resting meanwhile). Jobs wait their turn. Runs as you, never as root.
+Each job's state is in /srv/hq/shared/jobs/<id>.json (the assistant reads it, to tell you); its output in ~/jobs/<id>.log,
+or the --log file (`lab run` puts it in the project's data folder).
+"""
+import fcntl
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path(os.environ.get("HQ_JOBS", "/srv/hq/shared/jobs"))
+LOGS = Path(os.environ.get("HQ_JOB_LOGS", str(Path.home() / "jobs")))
+GPU = Path(os.environ.get("HQ_GPU", "/srv/hq/shared/gpu"))
+STATUS = Path(os.environ.get("HQ_GPU_STATUS", "/var/lib/hq-status/gpu.json"))
+LOCK = STATE / ".turn.lock"
+
+
+def save(job):
+    tmp = STATE / f".{job['id']}.tmp"
+    tmp.write_text(json.dumps(job))
+    tmp.chmod(0o640)
+    tmp.replace(STATE / f"{job['id']}.json")
+
+
+def load(number):
+    path = STATE / f"{number}.json"
+    if not number.isalnum() or not path.exists():
+        sys.exit(f"no job {number}. hq-job list shows them")
+    return json.loads(path.read_text())
+
+
+def gpu(want, wait=300):
+    """Asks the root switch to pause ("pause") or bring back ("resume") the assistant's model, and waits for it."""
+    part = GPU / ".want.part"
+    part.write_text(want)
+    part.replace(GPU / "want")
+    end = time.time() + wait
+    while time.time() < end:
+        try:
+            if json.loads(STATUS.read_text()).get("paused") == (want == "pause") and not (GPU / "want").exists():
+                return True
+        except (OSError, ValueError):
+            pass
+        time.sleep(2)
+    return False
+
+
+def log_of(job):
+    return Path(job["log"]) if job.get("log") else LOGS / f"{job['id']}.log"
+
+
+def tail(path, lines=5):
+    try:
+        text = path.read_bytes()[-4000:].decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return "\n".join([l for l in text.splitlines() if l.strip()][-lines:])[-600:]
+
+
+def work(job, command):
+    """The background part: wait its turn, (pause the model), run, (bring it back), record how it went."""
+    log = log_of(job)
+    with open(STATE / ".turn.lock", "w") as turn:
+        job.update(state="waiting")
+        save(job)
+        fcntl.flock(turn, fcntl.LOCK_EX)  # one job at a time
+        job.update(json.loads((STATE / f"{job['id']}.json").read_text()))  # stopped while it waited?
+        if job.get("stop"):
+            job.update(state="stopped", ended=time.time())
+            save(job)
+            return
+        paused = False
+        if job["gpu"]:
+            job.update(state="pausing chat")
+            save(job)
+            paused = gpu("pause")
+            if not paused:
+                job.update(state="failed", note="couldn't pause the chat model for the gpu", ended=time.time())
+                save(job)
+                gpu("resume")
+                return
+        job.update(state="running", started=time.time())
+        save(job)
+        with open(log, "ab") as out:
+            child = subprocess.Popen(command, cwd=job["cwd"], stdout=out, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
+            job["pid"] = child.pid
+            save(job)
+            code = child.wait()
+        if paused:
+            gpu("resume")
+        job.update(state="done" if code == 0 else "stopped" if code < 0 else "failed", code=code,
+                   ended=time.time(), last=tail(log))
+        save(job)
+
+
+def run(args):
+    use_gpu, name, log = False, None, None
+    while args and args[0] != "--":
+        flag = args.pop(0)
+        if flag == "--gpu":
+            use_gpu = True
+        elif flag == "--name" and args:
+            name = args.pop(0)[:60]
+        elif flag == "--log" and args:
+            log = os.path.abspath(args.pop(0))
+        else:
+            sys.exit(__doc__)
+    command = args[1:]
+    if not command:
+        sys.exit(__doc__)
+    LOGS.mkdir(mode=0o700, exist_ok=True)
+    job = {"id": secrets.token_hex(3), "name": name or Path(command[0]).name + (" " + Path(command[-1]).name if len(command) > 1 else ""),
+           "cwd": os.getcwd(), "gpu": use_gpu, "made": time.time(), "state": "waiting", **({"log": log} if log else {})}
+    save(job)
+    if os.fork():
+        print(f"job {job['id']} ({job['name']}) started. you'll get a text when it's done. hq-job log {job['id']} to watch")
+        return
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    try:
+        work(job, command)
+    except Exception:
+        job.update(state="failed", note="hq-job itself had a problem", ended=time.time())
+        save(job)
+        if job["gpu"]:
+            gpu("resume")
+    os._exit(0)
+
+
+def listing():
+    jobs = sorted((json.loads(p.read_text()) for p in STATE.glob("*.json")), key=lambda j: j["made"])[-15:]
+    for j in jobs:
+        took = f"{(j.get('ended') or time.time()) - j['started']:.0f}s" if j.get("started") else ""
+        print(f"{j['id']}  {j['state']:<12} {took:>8}  {'gpu ' if j['gpu'] else ''}{j['name']}")
+    if not jobs:
+        print("no jobs yet")
+
+
+def stop(number):
+    job = load(number)
+    job["stop"] = True
+    save(job)
+    if job.get("pid") and job["state"] == "running":
+        os.killpg(job["pid"], signal.SIGTERM)
+    print(f"stopping {number}")
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["run"]:
+        return run(args[1:])
+    if args[:1] == ["list"]:
+        return listing()
+    if args[:1] == ["log"] and len(args) == 2:
+        log = log_of(load(args[1]))
+        return print(log.read_text(errors="replace") if log.exists() else "(no output yet)")
+    if args[:1] == ["stop"] and len(args) == 2:
+        return stop(args[1])
+    print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,40 @@
+#!/usr/bin/python3 -I
+"""An empty "I'm alive" ping to Healthchecks.io. It sends no data about hq.
+
+No ping when Tailscale is down, because then hq is dark from Austin even if it's running.
+The URL is a secret, so it's never printed.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+URL = re.compile(r"https://hc-ping\.com/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def on_tailnet():
+    try:
+        out = subprocess.run(["/usr/bin/tailscale", "status", "--json"], capture_output=True, timeout=15, check=True)
+        status = json.loads(out.stdout)
+        return status.get("BackendState") == "Running" and bool(status["Self"].get("Online"))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return False
+
+
+def main():
+    url = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "url").read_text().strip()
+    if not URL.fullmatch(url):
+        sys.exit("the saved ping URL is malformed")
+    if not on_tailnet():
+        sys.exit("not on the tailnet, so no ping")
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "heartbeat"}), timeout=20).close()
+    except Exception as error:
+        sys.exit(f"ping failed: {type(error).__name__}")
+
+
+if __name__ == "__main__":
+    main()

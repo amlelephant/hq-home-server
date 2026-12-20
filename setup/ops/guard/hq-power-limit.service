@@ -1,0 +1,13 @@
+[Unit]
+Description=Cap CPU power at 125 W
+# must win the race: thermald restores whatever limit it found when it started
+Before=thermald.service
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-power-limit
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

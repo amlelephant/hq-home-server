@@ -1,0 +1,84 @@
+# Start or apply changes: sudo bash /srv/hq/stacks/dashboard/install.sh
+# ${HQ_IP} and ${HQ_NAME} come from .env here, which that installer writes from Tailscale (not in git).
+# Ports are bound to the Tailscale IP only. Never use 0.0.0.0: Docker bypasses ufw.
+name: dashboard
+
+services:
+  homepage:
+    image: ghcr.io/gethomepage/homepage:v2.8.0@sha256:019d8f063a7299e7c1c51ee4a70b692291809af3244894fbec2c2ac7d1f71b18
+    restart: unless-stopped
+    user: "1000:1000"
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    ports:
+      - "${HQ_IP:?run sudo bash /srv/hq/stacks/dashboard/install.sh}:80:3000"
+    environment:
+      HOMEPAGE_ALLOWED_HOSTS: "hq,${HQ_NAME},${HQ_IP},homepage:3000"
+      HOMEPAGE_VAR_HQ_NAME: ${HQ_NAME}
+      HOMEPAGE_VAR_HQ_IP: ${HQ_IP}
+      LOG_TARGETS: stdout
+    volumes:
+      # No Docker socket on purpose: it would give the dashboard root on hq.
+      - ./homepage:/app/config:ro
+
+  uptime-kuma:
+    image: louislam/uptime-kuma:2.5.12-slim-rootless@sha256:212d2131952eded9b2508620455f15f5c2c85c262aafd23b97a7447c53e1d1bc
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${HQ_IP}:3001:3001"
+    environment:
+      UPTIME_KUMA_DB_TYPE: sqlite
+    volumes:
+      - kuma:/app/data
+
+  status:
+    # Feeds the System section. No published port; sees only status.json.
+    image: python:3-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    command: ["python", "-I", "-B", "/app/server.py"]
+    volumes:
+      - ./status:/app:ro
+      - type: bind
+        source: /var/lib/hq-status
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+
+  switch:
+    # The Satisfactory on/off button. No Docker access: it only drops "on" or "off" in a folder,
+    # and a root job on the host (hq-satisfactory-switch) does the starting and stopping.
+    image: python:3-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    command: ["python", "-I", "-B", "/app/switch.py"]
+    environment:
+      SWITCH_ORIGINS: "http://hq http://${HQ_NAME} http://${HQ_IP}"
+    ports:
+      - "${HQ_IP}:8091:8080"
+    volumes:
+      - ../satisfactory/switch.py:/app/switch.py:ro
+      - type: bind
+        source: /var/lib/hq-status
+        target: /status
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /srv/hq/shared/satisfactory
+        target: /requests
+        bind:
+          create_host_path: false
+
+volumes:
+  kuma:

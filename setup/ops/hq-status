@@ -1,0 +1,118 @@
+#!/usr/bin/python3 -I
+"""Writes the numbers for the dashboard's System section. Nothing private goes in here.
+
+Each row is text plus a state: 1 is fine, -1 is a problem (shown as a red word).
+"""
+import datetime, json, os, shutil, subprocess, time
+from pathlib import Path
+
+OUT = Path("/var/lib/hq-status/status.json")
+BACKUP = Path("/var/lib/hq-backup/result.json")
+MEDIA = "/srv/media"
+CHAT = "https://@HQ_NAME@"  # the installer fills in hq's Tailscale name
+
+
+def row(text, fine):
+    return {"text": text, "state": 1 if fine else -1}
+
+
+def backup():
+    result = json.loads(BACKUP.read_text())
+    when = datetime.datetime.fromtimestamp(result["time"])
+    days = (datetime.date.today() - when.date()).days
+    day = "Today" if days == 0 else "Yesterday" if days == 1 else f"{when:%b} {when.day}"
+    fresh = time.time() - result["time"] < 30 * 3600
+    return row(f"{day} {when:%-I:%M %p}", result["ok"] and fresh)
+
+
+def disk(path):
+    d = shutil.disk_usage(path)
+    size, unit = (1e12, "TB") if d.total >= 1e12 else (1e9, "GB")
+    free = f"{d.free / size:.1f}" if unit == "TB" else f"{d.free / size:.0f}"
+    return row(f"{free} {unit} free", d.free / d.total > 0.10)
+
+
+def media():
+    return disk(MEDIA) if os.path.ismount(MEDIA) else row("Not mounted", False)
+
+
+def memory():
+    m = {k: int(v.split()[0]) * 1024 for k, v in
+         (line.split(":") for line in Path("/proc/meminfo").read_text().splitlines())}
+    total, free = m["MemTotal"], m["MemAvailable"]
+    return row(f"{free / 2**30:.0f} of {total / 2**30:.0f} GB free", free / total > 0.08)
+
+
+def cpu():
+    for h in Path("/sys/class/hwmon").iterdir():
+        if (h / "name").read_text().strip() == "coretemp":
+            t = int((h / "temp1_input").read_text()) // 1000
+            return row(f"{t} °C", t < 95)
+    raise RuntimeError("no CPU sensor")
+
+
+def gpu():
+    out = subprocess.run(
+        ["/usr/bin/nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, timeout=15, check=True).stdout
+    t = int(out.splitlines()[0])
+    return row(f"{t} °C", t < 85)
+
+
+def answers(path):
+    return subprocess.run(["/usr/bin/curl", "-fs", "-m", "5", "-o", "/dev/null", CHAT + path],
+                          capture_output=True, timeout=8).returncode == 0
+
+
+def health(container):
+    """healthy, starting, or anything else for down. Asks Docker for that one word and nothing else."""
+    out = subprocess.run(
+        ["/usr/bin/docker", "inspect", "-f", "{{if .State.Running}}{{.State.Health.Status}}{{end}}", container],
+        capture_output=True, text=True, timeout=5, env={"PATH": "/usr/bin:/bin", "DOCKER_CONFIG": "/nonexistent"})
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def chat():
+    """Up or which part is down. Never reads a text, a log or her files."""
+    if not answers("/_matrix/client/versions"):
+        return row("Chat down", False)
+    for container, down in (("chat-model-1", "Model down"), ("chat-bot-1", "Bot down")):
+        state = health(container)
+        if state != "healthy":
+            return row("Starting" if state == "starting" else down, False)
+    if not answers("/chat"):
+        return row("Web page down", False)
+    return row("Up", True)
+
+
+def satisfactory():
+    """On or off, for the home page's button. Not a health row: off is fine."""
+    out = subprocess.run(["/usr/bin/docker", "inspect", "-f", "{{.State.Running}}", "satisfactory-satisfactory-1"],
+                         capture_output=True, text=True, timeout=5, env={"PATH": "/usr/bin:/bin", "DOCKER_CONFIG": "/nonexistent"})
+    on = out.returncode == 0 and out.stdout.strip() == "true"
+    players = None
+    try:  # written by hq-satisfactory-idle every 5 minutes
+        seen = json.loads(Path("/var/lib/hq-status/satisfactory-players.json").read_text())
+        players = seen["players"] if time.time() - seen["at"] < 900 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    text = "Off" if not on else "On" if players is None else f"On, {players} playing" if players else "On, nobody on"
+    return {"text": text, "state": 1, "value": "on" if on else "off", "players": players if on else None}
+
+
+def collect():
+    data = {"time": time.time()}
+    for name, check in (("chat", chat), ("backup", backup), ("ssd", lambda: disk("/")), ("media", media),
+                        ("memory", memory), ("cpu", cpu), ("gpu", gpu), ("satisfactory", satisfactory)):
+        try:
+            data[name] = check()
+        except Exception:
+            data[name] = row("Unknown", False)
+    return data
+
+
+if __name__ == "__main__":
+    tmp = OUT.with_suffix(".tmp")
+    tmp.write_text(json.dumps(collect()))
+    tmp.chmod(0o644)
+    tmp.replace(OUT)

@@ -1,0 +1,36 @@
+[Unit]
+Description=the assistant's read-only view of the server (secrets hidden)
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/hq-look
+Restart=always
+RestartSec=3
+User=hq-look
+Group=hq-look
+# the socket still ends up in the assistant's group (10002): its folder is setgid to that group
+# the one extra power: read files it doesn't own. Nothing can be written anywhere but its socket folder
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+UMask=0007
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hq-chat/look
+# secrets are also hidden here, in case a name slips past the filter
+InaccessiblePaths=-/home/amlelephant/.ssh -/home/amlelephant/.gnupg -/home/amlelephant/.claude -/home/amlelephant/.claude.json -/home/amlelephant/.config -/home/amlelephant/.bash_history
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Do calendar requests texted to the assistant (Claude, restricted, calendar tools only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=amlelephant
+Group=amlelephant
+Environment=HOME=/home/amlelephant
+ExecStart=/usr/local/bin/hq-calendar
+TimeoutStartSec=30min
+NoNewPrivileges=yes
+PrivateTmp=yes
+Nice=5

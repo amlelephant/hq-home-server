@@ -1,0 +1,264 @@
+#!/usr/bin/python3 -I
+"""The assistant's eyes on the server: read-only, over one unix socket only her container can reach.
+
+  GET /list?path=           a folder's entries
+  GET /read?path=&start=    a text file, 200 lines at a time, numbered
+  GET /search?path=&q=      lines containing q (any case) in the text files under path
+  GET /find?path=&name=     files and folders whose name contains name
+
+Only under ROOTS. Secrets are hidden: key and password files, .env files, .ssh and the like never show up in a list,
+search or read, and a line that looks like "password = ..." is shown with its value blanked. Nothing here can write,
+and nothing that's read goes to a log. Runs as its own user with one extra power, reading files it doesn't own
+(CAP_DAC_READ_SEARCH), on the host (not in a container, where that power could reach outside its mounts).
+"""
+import json
+import os
+import re
+import shutil
+import socketserver
+import sqlite3
+import stat
+import sys
+import tempfile
+import time
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlsplit
+
+SOCKET = os.environ.get("LOOK_SOCKET", "/var/lib/hq-chat/look/look.sock")
+ROOTS = [r for r in os.environ.get("LOOK_ROOTS", "/srv/hq:/home/amlelephant:/srv/media").split(":") if r]
+LINES, MAX_FILE, MAX_DB, HITS, WALK_SECONDS = 200, 2_000_000, 50_000_000, 40, 8
+ROWS = 25  # newest rows shown per database table
+SHADOW = re.compile(r".+_(?:data|idx|content|docsize|config)$|^sqlite_")  # search-index innards, not data
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache", ".npm", ".local", "lost+found"}
+# any part of the path matching one of these is a secret, and is treated as if it doesn't exist
+SECRET = re.compile(
+    r"^(?:\.env(?:\..+)?|.+\.env|.*\.(?:key|pem|p12|pfx|kdbx|keystore|jks|gpg|asc|ovpn)|id_(?:rsa|dsa|ecdsa|ed25519).*"
+    r"|.*(?:password|passwd|secret|token|credential|apikey|api_key|private[_-]?key).*|\.netrc|\.pgpass|\.git-credentials"
+    r"|\.ssh|\.gnupg|\.password-store|\.aws|\.docker|\.kube|\.claude|\.config|authorized_keys|known_hosts|shadow"
+    r"|(?:.*[._-])?keys?\d*(?:[._-].*)?|\.claude\.json|.*_history|\.lesshst|\.viminfo|\.nv|tailscaled?\.state)$", re.I)
+ALLOWED = re.compile(r"^\.env\.example$", re.I)
+VALUE = re.compile(r"((?:pass(?:word|wd)?|secret|token|api[_-]?key|auth|bearer|private[_-]?key|client[_-]?secret|cookie|session)"
+                   r"[\w.-]*[\"']?\s*[:=]\s*[\"']?)([^\s\"',;]{6,})", re.I)
+KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+LONG_SECRET = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|xox[abp]-[A-Za-z0-9-]{10,}|tskey-[A-Za-z0-9-]{10,}"
+                         r"|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9_-]{20,}|hc-ping\.com/[A-Za-z0-9-]{8,})")
+
+
+class No(Exception):
+    pass
+
+
+def secret(path):
+    parts = path.split("/")
+    return any(p and SECRET.match(p) and not ALLOWED.match(p) for p in parts)
+
+
+def where(raw):
+    """A real path under a root, after following links, that isn't a secret. Raises No otherwise."""
+    if not isinstance(raw, str) or not raw.startswith("/") or "\0" in raw or len(raw) > 1000:
+        raise No("give a full path, starting with /")
+    path = os.path.realpath(raw)
+    if not any(path == r or path.startswith(r + "/") for r in ROOTS):
+        raise No("that's outside what i can see: " + ", ".join(ROOTS))
+    if secret(path) or secret(os.path.normpath(raw)):
+        raise No("that's private (a password, key or similar), so i can't open it")
+    if not os.path.exists(path):
+        raise No("there's nothing at that path")
+    return path
+
+
+def clean(line):
+    if LONG_SECRET.search(line):
+        line = LONG_SECRET.sub("[hidden]", line)
+    return VALUE.sub(lambda m: m[1] + "[hidden]", line)
+
+
+def database(path):
+    """A SQLite file as text: each table, its columns, and its newest rows. Read from a private copy, so the live
+    file is never locked or changed."""
+    folder = tempfile.mkdtemp()
+    try:
+        copy = os.path.join(folder, "copy.db")
+        shutil.copyfile(path, copy)
+        db = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
+        try:
+            tables = [r[0] for r in db.execute("select name from sqlite_master where type='table' order by name")
+                      if not SHADOW.match(r[0])]
+            out = [f"a database with {len(tables)} table{'s' if len(tables) != 1 else ''}. newest {ROWS} rows of each, newest first:"]
+            for table in tables:
+                name = table.replace('"', '""')
+                cols = [r[1] for r in db.execute(f'pragma table_info("{name}")')]
+                count = db.execute(f'select count(*) from "{name}"').fetchone()[0]
+                out.append(f"\n== {table} ({', '.join(cols)}): {count} rows")
+                try:
+                    rows = db.execute(f'select * from "{name}" order by rowid desc limit {ROWS}').fetchall()
+                except sqlite3.Error:
+                    rows = db.execute(f'select * from "{name}" limit {ROWS}').fetchall()
+                for row in rows:
+                    out.append(" | ".join(f"{c}={'<binary>' if isinstance(v, bytes) else str(v)[:150]}" for c, v in zip(cols, row)))
+            return "\n".join(out)
+        finally:
+            db.close()
+    except sqlite3.Error:
+        raise No("i couldn't open that database") from None
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def text_of(path):
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise No("that isn't a regular file")
+    if info.st_size <= MAX_DB:
+        with open(path, "rb") as f:
+            if f.read(16) == b"SQLite format 3\0":
+                return database(path)
+    if info.st_size > MAX_FILE:
+        raise No(f"that file is too big to read ({info.st_size // 1_000_000} MB)")
+    with open(path, "rb") as f:
+        data = f.read()
+    if b"\0" in data[:8000]:
+        raise No("that's a binary file, not text")
+    text = data.decode("utf-8", "replace")
+    if KEY_BLOCK.search(text):
+        raise No("that file holds a private key, so i can't open it")
+    return text
+
+
+def listing(path):
+    if not os.path.isdir(path):
+        raise No("that isn't a folder")
+    out = []
+    for entry in sorted(os.scandir(path), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower())):
+        if secret(entry.name):
+            continue
+        try:
+            kind = "dir" if entry.is_dir(follow_symlinks=False) else "link" if entry.is_symlink() else "file"
+            size = entry.stat(follow_symlinks=False).st_size if kind == "file" else None
+        except OSError:
+            continue
+        out.append({"name": entry.name, "kind": kind, **({"size": size} if size is not None else {})})
+    return {"path": path, "entries": out[:300], "more": max(0, len(out) - 300)}
+
+
+def reading(path, start):
+    lines = text_of(path).splitlines()
+    start = max(1, start)
+    chunk = lines[start - 1:start - 1 + LINES]
+    return {"path": path, "start": start, "total": len(lines),
+            "lines": [f"{start + i}: {clean(line)[:400]}" for i, line in enumerate(chunk)]}
+
+
+def walk(path):
+    """Text files under path, skipping secrets, big folders and anything over the time budget."""
+    end = time.monotonic() + WALK_SECONDS
+    if os.path.isfile(path):
+        yield path
+        return
+    for top, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not secret(d))
+        for name in sorted(files):
+            if time.monotonic() > end:
+                return
+            if not secret(name):
+                yield os.path.join(top, name)
+
+
+def searching(path, query):
+    if not query or len(query) > 200:
+        raise No("search for a word or phrase")
+    q, hits, files = query.lower(), [], 0
+    for file in walk(path):
+        try:
+            text = text_of(where(file))  # the same checks as a read: a link out of the roots, or to a secret, is skipped
+        except (No, OSError):
+            continue
+        files += 1
+        for number, line in enumerate(text.splitlines(), 1):
+            if q in line.lower():
+                hits.append(f"{file}:{number}: {clean(line.strip())[:240]}")
+                if len(hits) >= HITS:
+                    return {"query": query, "hits": hits, "more": True}
+    return {"query": query, "hits": hits, "more": False, "files_searched": files}
+
+
+def finding(path, name):
+    if not name or len(name) > 200:
+        raise No("give part of a name")
+    n, out = name.lower(), []
+    end = time.monotonic() + WALK_SECONDS
+    for top, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not secret(d))
+        for entry in dirs + sorted(files):
+            if n in entry.lower() and not secret(entry):
+                out.append(os.path.join(top, entry) + ("/" if entry in dirs else ""))
+                if len(out) >= 60:
+                    return {"found": out, "more": True}
+        if time.monotonic() > end:
+            break
+    return {"found": out, "more": False}
+
+
+def answer(route, query):
+    one = lambda k, default="": query.get(k, [default])[0]
+    path = where(one("path"))
+    if route == "/list":
+        return listing(path)
+    if route == "/read":
+        start = one("start", "1")
+        return reading(path, int(start) if start.isdigit() and len(start) < 9 else 1)
+    if route == "/search":
+        return searching(path, one("q"))
+    if route == "/find":
+        return finding(path, one("name"))
+    raise KeyError(route)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def address_string(self):
+        return "assistant"
+
+    def give(self, value, status=200):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        try:
+            self.give(answer(url.path, parse_qs(url.query)))
+        except KeyError:
+            self.give({"error": "not found"}, 404)
+        except No as problem:
+            self.give({"error": str(problem)}, 400)
+        except OSError:
+            self.give({"error": "i couldn't open that"}, 400)
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # never a traceback with a path or a line in it
+
+
+def main():
+    try:
+        os.unlink(SOCKET)
+    except FileNotFoundError:
+        pass
+    os.umask(0o007)
+    server = Server(SOCKET, Handler)
+    os.chmod(SOCKET, 0o660)  # the folder's group (the assistant's) may connect; no one else
+    print("hq-look ready", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

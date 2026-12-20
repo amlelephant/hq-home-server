@@ -1,0 +1,152 @@
+# The assistant: Matrix server, model and bot. install.sh copies this to /opt/hq/chat and runs it there,
+# so what reads private texts can't be changed by editing the repo.
+#   apply changes: sudo bash /srv/hq/stacks/chat/install.sh
+#
+# restart: always, so all three come back at boot whatever state they were left in.
+# The bot and the model have no internet. Only Matrix does, for iPhone notifications,
+# which carry message IDs and no text.
+name: chat
+
+services:
+  matrix:
+    image: ghcr.io/matrix-construct/tuwunel:v1.9.4@sha256:0e86c6164d6c9f5b60291938eb61ad8395021c37fe58d47a963ea7edddbedaec
+    restart: always
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 4096
+    environment: {TUWUNEL_CONFIG: /etc/tuwunel.toml}
+    tmpfs: ["/tmp"]
+    healthcheck: {interval: 30s, timeout: 10s, start_period: 60s}
+    ports: ["127.0.0.1:8008:8008"]
+    volumes:
+      - ./tuwunel.toml:/etc/tuwunel.toml:ro
+      - /etc/hq-chat/matrix:/secrets:ro
+      - /var/lib/hq-chat/matrix:/var/lib/tuwunel
+      - /srv/hq/private/chat/matrix-backup:/backup
+    networks: [out, inside]
+    logging: &small {driver: json-file, options: {max-size: "2m", max-file: "2"}}
+
+  model:
+    image: ghcr.io/ggml-org/llama.cpp@sha256:f46a7938f84a62f7c2eba2dfc985d921cb54fb3ec7b4e729cec2cee2cbace609
+    restart: always
+    gpus: all
+    user: "10002:10002"
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment: {HOME: /tmp}
+    tmpfs: ["/tmp"]
+    # a power cut leaves the old socket behind, and it won't start over one
+    entrypoint: ["/bin/sh", "-c", "umask 077; rm -f /sock/llama.sock; exec /app/llama-server \"$$@\"", "llama"]
+    command: [-m, /models/gemma-4-26B_q4_0-it.gguf, --offline, --host, /sock/llama.sock, --no-slots, --no-webui, --log-disable,
+              -c, "8192", -np, "1", -t, "8", -fitt, "1800", --cache-ram, "1024", --reasoning, "off"]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "--unix-socket", "/sock/llama.sock", "http://localhost/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 180s
+    volumes:
+      - /home/amlelephant/models:/models:ro
+      - /var/lib/hq-chat/sock:/sock
+    logging: {driver: none}
+
+  # search by meaning for the assistant's memory: a small model, CPU only, no network, same image as the chat model
+  embed:
+    image: ghcr.io/ggml-org/llama.cpp@sha256:f46a7938f84a62f7c2eba2dfc985d921cb54fb3ec7b4e729cec2cee2cbace609
+    restart: always
+    user: "10002:10002"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment: {HOME: /tmp}
+    tmpfs: ["/tmp"]
+    entrypoint: ["/bin/sh", "-c", "umask 077; rm -f /sock/embed.sock; exec /app/llama-server \"$$@\"", "llama"]
+    command: [-m, /models/nomic-embed-text-v1.5.Q8_0.gguf, --offline, --host, /sock/embed.sock, --embedding,
+              --pooling, mean, -ngl, "0", -c, "2048", -b, "2048", -ub, "2048", -t, "4", --no-webui, --log-disable]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "--unix-socket", "/sock/embed.sock", "http://localhost/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+    volumes:
+      - /home/amlelephant/models:/models:ro
+      - /var/lib/hq-chat/sock:/sock
+    logging: {driver: none}
+
+  # voice memos to text, CPU only, no network; the assistant reaches it through a socket file
+  whisper:
+    build: ./whisper
+    image: hq-whisper:1
+    restart: always
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment: {WHISPER_THREADS: "8"}
+    volumes:
+      - /home/amlelephant/models:/models:ro
+      - /var/lib/hq-chat/sock:/sock
+    logging: *small  # startup errors only: listen.py never logs audio or words
+
+  bot:
+    image: python:3-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+    restart: always
+    init: true
+    user: "10002:10002"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      BOT_AIDEN: "@aiden:${HQ_NAME:?run the chat installer}"
+      BOT_SITE: "https://${HQ_NAME}"
+    command: [python, -B, /app/bot.py]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(time.time()-os.path.getmtime('/tmp/alive')>120)"]
+      interval: 30s
+      start_period: 60s
+    volumes:
+      - ./bot:/app:ro
+      # her password and her archive: folders named after her Matrix account (BOT_USER, from face/identity.json)
+      - /etc/hq-chat/${BOT_USER:?run the chat installer}:/secrets:ro
+      - /srv/hq/private/chat/${BOT_USER}:/data
+      # workout photos out to the reader, what it read back. No texts go here.
+      - /srv/hq/shared/workouts:/workouts
+      # the task list copy to read, and a drop box for tasks she adds. The tasks page takes them.
+      - /srv/hq/shared/tasks:/tasks:ro
+      - /srv/hq/shared/tasks-in:/tasks-in
+      # the morning admin reports, so "add the 7-eleven thing" gets the specifics (read only, stays on hq)
+      - /srv/hq/shared/admin:/admin:ro
+      # her read-only view of the server (hq-look, secrets hidden), and changes he said yes to, for hq-edit
+      - /var/lib/hq-chat/look:/look
+      - /srv/hq/shared/edits:/edits
+      # meals: only the food words go out to the meal helper; its estimate comes back here
+      - /srv/hq/shared/meals:/meals
+      # her memory socket for the Memory page; only the web service's group can reach it
+      - /var/lib/hq-chat/memory:/memory
+      # weight and measurements he texts her, for the fitness page (private)
+      - /srv/hq/private/body-in:/body-in
+      # today's food totals and goals, written by the fitness page (private, read only)
+      - /srv/hq/private/body-out:/body-out:ro
+      # calendar requests out to the helper (just the request), its answers back
+      - /srv/hq/shared/calendar:/calendar
+      # the Satisfactory server: she drops "on" or "off" for the root switch, and reads whether it's on
+      - /srv/hq/shared/satisfactory-chat:/game-in
+      # long jobs he runs with hq-job: their state, read only, so she can tell him when one is done
+      - /srv/hq/shared/jobs:/jobs:ro
+      - /srv/hq/shared/deploy:/deploy:ro   # merged code waiting to be installed (hq-github sync)
+      - /srv/hq/shared/deploy-in:/deploy-in   # his yes: one commit id, for the root job hq-deploy
+      - /var/lib/hq-status:/status:ro
+      - /var/lib/hq-chat/sock:/sock
+      - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
+    networks: [inside]
+    logging: *small
+
+networks:
+  out:
+  inside:
+    internal: true

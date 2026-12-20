@@ -1,0 +1,28 @@
+#!/bin/bash
+# Turns every RGB light OpenRGB can find off: motherboard (MSI Mystic Light), case fans (Corsair Lighting Node),
+# GPU (ASUS), and RAM if it has lights. Run at boot by hq-lights-off.service, since most of them come back on rainbow.
+# "off" where a device has that mode, otherwise solid black, which those controllers keep without software running.
+set -u
+OPENRGB=/usr/bin/openrgb
+sleep "${LIGHTS_WAIT:-15}"  # let USB devices settle after boot
+list=$("$OPENRGB" --noautoconnect --list-devices 2>/dev/null)
+count=$(grep -cE '^[0-9]+: ' <<<"$list")
+echo "found $count lighting devices"
+for n in $(grep -oE '^[0-9]+' <<<"$list"); do
+  name=$(grep -E "^$n: " <<<"$list" | cut -d' ' -f2-)
+  if [[ $name == *Corsair* ]]; then
+    # the hub can't tell how many fans hang off it, so cover the most a channel can hold; a fan past the
+    # count it knows about would keep glowing
+    for size in 204 120 96 64 48; do
+      "$OPENRGB" --noautoconnect -d "$n" -z 0 -s "$size" -m off >/dev/null 2>&1 && { echo "  ($size lights on the hub)"; break; }
+    done
+  fi
+  if "$OPENRGB" --noautoconnect -d "$n" -m off >/dev/null 2>&1; then
+    echo "  off: $name"
+  elif "$OPENRGB" --noautoconnect -d "$n" -m static -c 000000 >/dev/null 2>&1 ||
+       "$OPENRGB" --noautoconnect -d "$n" -m direct -c 000000 >/dev/null 2>&1; then
+    echo "  black: $name"
+  else
+    echo "  couldn't change: $name"
+  fi
+done

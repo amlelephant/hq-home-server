@@ -1,0 +1,118 @@
+#!/usr/bin/python3 -I
+"""Does calendar requests Aiden texts to the assistant, right away, with Claude.
+
+  /srv/hq/shared/calendar/in/<id>.json    from the assistant: {"request": his request in his words, "sent": time}
+  /srv/hq/shared/calendar/out/<id>.json   for the assistant: {"status": "ok"|"failed", "reply": what to text him}
+
+Runs as amlelephant (where the Claude login lives), started by hq-calendar.path when a request arrives. Claude Code runs
+in restricted mode in an empty folder holding only his calendar rules, with calendar tools and nothing else: no shell,
+no email, no web. Only the request goes to Claude, never the rest of the chat. The journal gets outcomes, never words.
+"""
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+FOLDER = Path(os.environ.get("CALENDAR_FOLDER", "/srv/hq/shared/calendar"))
+PROMPT = Path(os.environ.get("CALENDAR_PROMPT", "/srv/hq/setup/calendar/prompt.md"))
+POLICIES = Path(os.environ.get("CALENDAR_POLICIES", "/srv/hq/data/admin/policies.md"))
+REPORTS = Path(os.environ.get("CALENDAR_REPORTS", "/srv/hq/shared/admin"))  # the morning admin reports
+CLAUDE = os.environ.get("CALENDAR_CLAUDE", "/home/amlelephant/.local/bin/claude")
+HOME = ZoneInfo("America/Chicago")
+JOB = re.compile(r"[0-9a-f]{16}")
+CAL = "mcp__claude_ai_Google_Calendar__"
+ALLOWED = ["Read", *(CAL + t for t in ("list_calendars", "list_events", "get_event", "search_events", "suggest_time",
+                                       "create_event", "update_event", "delete_event"))]
+NEVER = ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Glob", "Grep", CAL + "respond_to_event"]
+FAILED = "i couldn't get to your calendar just now. try again in a bit?"
+
+
+def parse(text):
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("no JSON")
+    got = json.loads(text[start:end + 1], strict=False)  # line breaks inside are fine
+    reply = " ".join(str(got["reply"]).split())[:400]
+    if not reply:
+        raise ValueError("empty")
+    return reply, got.get("waiting") is True
+
+
+def run(request, sent):
+    with tempfile.TemporaryDirectory(prefix="hq-calendar-") as work:
+        if POLICIES.exists():
+            shutil.copyfile(POLICIES, Path(work) / "policies.md")
+        reports = sorted(p for p in REPORTS.glob("[0-9]*.md") if p.is_file() and not p.is_symlink())[-4:]
+        if reports:  # one file with a fixed name: the helper can read files but not list folders
+            undo = sorted(p for p in REPORTS.glob("[0-9]*.undo.json") if p.is_file() and not p.is_symlink())[-2:]
+            (Path(work) / "admin-reports.md").write_text(
+                "".join(f"\n\n===== admin report {p.stem} =====\n\n{p.read_text()}" for p in reports)
+                + "".join(f"\n\n===== exactly what the admin pass changed, run {p.name[:15]} (for undoing) =====\n\n"
+                          f"{p.read_text()}" for p in undo))
+        prompt = PROMPT.read_text().format(request=request.replace('"', "'"), sent=f"{sent:%A %Y-%m-%d %-I:%M %p}")
+        done = subprocess.run(
+            [CLAUDE, "-p", prompt, "--model", "opus", "--restricted", "--no-session-persistence", "--output-format", "json",
+             "--allowedTools", *ALLOWED, "--disallowedTools", *NEVER],
+            cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+    result = json.loads(done.stdout or "{}")
+    if result.get("is_error"):
+        raise ValueError("claude failed")
+    return parse(str(result.get("result") or ""))
+
+
+def save(job, data):
+    out = FOLDER / "out"
+    tmp = out / f".{job}.tmp"
+    tmp.write_text(json.dumps(data))
+    tmp.chmod(0o640)  # the assistant reads it through the folder's group
+    tmp.replace(out / f"{job}.json")
+    for old in out.glob("*.json"):
+        if time.time() - old.stat().st_mtime > 2 * 86400:
+            old.unlink(missing_ok=True)
+
+
+def one(path):
+    job = path.stem
+    try:
+        got = json.loads(path.read_text()[:5000])
+        request = " ".join(str(got["request"]).split())[:2500]
+        sent = dt.datetime.fromtimestamp(float(got["sent"]), HOME)
+    except (OSError, ValueError, KeyError, TypeError):
+        request, sent = "", dt.datetime.now(HOME)
+    path.unlink(missing_ok=True)  # taken: never done twice
+    started = time.monotonic()
+    try:
+        if not request:
+            raise ValueError("no request")
+        reply, waiting = run(request, sent)
+        data = {"status": "ok", "reply": reply, "waiting": waiting}
+    except (ValueError, subprocess.TimeoutExpired, OSError) as error:
+        data = {"status": "failed", "reply": FAILED}
+        print("calendar request failed:", type(error).__name__, flush=True)
+    save(job, data)
+    print(f"calendar request: {data['status']}, {time.monotonic() - started:.0f}s", flush=True)
+
+
+def main():
+    inbox = FOLDER / "in"
+    for _ in range(6):
+        for path in sorted(inbox.glob("*.json")):
+            if JOB.fullmatch(path.stem):
+                one(path)
+        for stray in inbox.iterdir():
+            if time.time() - stray.stat().st_mtime > 600 or not (JOB.fullmatch(stray.stem) or stray.name.startswith(".")):
+                stray.unlink(missing_ok=True)
+        if not any(inbox.iterdir()):
+            return
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

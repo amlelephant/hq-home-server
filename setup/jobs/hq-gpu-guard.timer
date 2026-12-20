@@ -1,0 +1,9 @@
+[Unit]
+Description=Every 10 minutes: bring the assistant's model back if a GPU job died while it was paused
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

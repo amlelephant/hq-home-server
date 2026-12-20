@@ -1,0 +1,8 @@
+[Unit]
+Description=hq: watch for Aiden's yes to an install (from the assistant)
+
+[Path]
+PathExists=/srv/hq/shared/deploy-in/want
+
+[Install]
+WantedBy=paths.target

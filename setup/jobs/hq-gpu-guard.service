@@ -1,0 +1,9 @@
+[Unit]
+Description=Bring the assistant's model back if no GPU job holds the graphics card
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-gpu-switch --guard
+
+TimeoutStartSec=5min

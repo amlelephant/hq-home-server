@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for file changes Aiden approved in chat
+
+[Path]
+DirectoryNotEmpty=/srv/hq/shared/edits/in
+
+[Install]
+WantedBy=paths.target

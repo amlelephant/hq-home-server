@@ -1,0 +1,104 @@
+#!/usr/bin/python3 -I
+"""Caps CPU package power at 125 W, sustained and burst, since the BIOS won't save the setting.
+
+  hq-power-limit          set it and check that it stuck (root)
+  hq-power-limit --test   90 seconds of full load, then report what the CPU really draws
+
+It has to run before thermald starts. When the CPU gets hot thermald lowers the sustained
+limit, and afterward it restores whatever the limit was when thermald started. If that was
+the BIOS's 4096 W, our limit is gone within seconds. Burst is capped too: uncapped, this
+CPU reaches 100 C in about a second, long before the sustained average kicks in.
+"""
+import multiprocessing
+import os
+import sys
+import time
+from pathlib import Path
+
+WATTS = 125
+TARGET = WATTS * 1_000_000
+SLACK = 1_000_000
+
+
+def package(root=Path("/sys/class/powercap"), wait=15):
+    until = time.monotonic() + wait  # early at boot the driver may still be loading
+    while True:
+        for zone in sorted(root.glob("intel-rapl:*")):
+            if (zone / "name").read_text().strip() != "package-0":
+                continue
+            found = {}
+            for number in range(3):
+                name = zone / f"constraint_{number}_name"
+                if name.exists():
+                    found[name.read_text().strip()] = zone / f"constraint_{number}_power_limit_uw"
+            if "long_term" in found and "short_term" in found:
+                return zone, (found["long_term"], found["short_term"])
+        if time.monotonic() >= until:
+            sys.exit("no package power control found")
+        time.sleep(0.5)
+
+
+def apply(limits):
+    changed = []
+    for limit in limits:
+        # lower is fine: that's thermald cooling it down
+        if int(limit.read_text()) > TARGET + SLACK:
+            limit.write_text(str(TARGET))
+            changed.append(limit)
+    if changed:
+        time.sleep(1)
+        if any(int(limit.read_text()) > TARGET + SLACK for limit in changed):
+            sys.exit("the firmware refused the power limit")
+        print(f"CPU limit set to {WATTS} W")
+
+
+def temperature():
+    for monitor in Path("/sys/class/hwmon").glob("hwmon*"):
+        if (monitor / "name").read_text().strip() == "coretemp":
+            return int((monitor / "temp1_input").read_text()) / 1000
+    return 0
+
+
+def burn(until):
+    number = 1.0001
+    while time.monotonic() < until:
+        for _ in range(100_000):
+            number = (number * 1.0000001 + 0.0000003) % 1000
+
+
+def measure(zone, limits):
+    print("testing under full load, 90 seconds")
+    begun = time.monotonic()
+    fork = multiprocessing.get_context("fork")
+    workers = [fork.Process(target=burn, args=(begun + 90,)) for _ in range(os.cpu_count())]
+    for worker in workers:
+        worker.start()
+    counter, wrap = zone / "energy_uj", int((zone / "max_energy_range_uj").read_text())
+    first, start, highest, hottest = None, None, [0] * len(limits), 0
+    while time.monotonic() - begun < 88:
+        highest = [max(old, int(limit.read_text())) for old, limit in zip(highest, limits)]
+        if time.monotonic() - begun >= 60:
+            if first is None:
+                first, start = int(counter.read_text()), time.monotonic()
+            hottest = max(hottest, temperature())
+        time.sleep(0.2)
+    used, seconds = (int(counter.read_text()) - first) % wrap, time.monotonic() - start
+    for worker in workers:
+        worker.join()
+    watts = used / seconds / 1_000_000
+    print(f"measured {watts:.0f} W and {hottest:.0f} C at full load "
+          f"(highest limits seen: {' and '.join(str(h // 1_000_000) for h in highest)} W)")
+    if max(highest) > TARGET + SLACK:
+        sys.exit("FAILED: something raised the limit during the test")
+    if watts > WATTS * 1.06:
+        sys.exit("FAILED: the CPU is ignoring the limit")
+    if hottest >= 95:
+        print("NOTE: the limit works, but that's too hot for 125 W. The cooler needs a look.")
+
+
+if __name__ == "__main__":
+    zone, limits = package()
+    if "--test" in sys.argv:
+        measure(zone, limits)
+    else:
+        apply(limits)

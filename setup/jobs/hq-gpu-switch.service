@@ -1,0 +1,8 @@
+[Unit]
+Description=Pause or bring back the assistant's model for a GPU job (hq-job --gpu)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-gpu-switch
+TimeoutStartSec=5min

@@ -1,0 +1,9 @@
+[Unit]
+Description=hq: work on new GitHub issues with Claude Code in a sandbox
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-github issues
+TimeoutStartSec=60min

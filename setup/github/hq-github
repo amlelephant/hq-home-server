@@ -1,0 +1,509 @@
+#!/usr/bin/python3 -I
+"""hq on GitHub: keeps /srv/hq and the repo in step, turns Aiden's issues into pull requests, and installs merged code
+when he says yes. One file, three jobs, each run by its own systemd unit:
+
+  hq-github sync     as amlelephant, every 5 min: fast-forward to merged code, push hq's own commits, never guess
+  hq-github issues   as root, every 2 min: one new issue -> Claude Code in a sandbox container -> a branch and a PR
+  hq-github deploy   as root, when the assistant passes his yes: run the installers that merged code needs, report back
+
+Root here never runs git or gh itself: every repo and GitHub step runs as amlelephant (runuser), so a repo's own
+config or hooks can't act as root. Root only starts the sandbox container and runs installers from the allowlist,
+and only when hq sits exactly at the commit that was merged on GitHub.
+"""
+import fcntl
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+GH_REPO = "amlelephant/hq-home-server"
+OWNER = "amlelephant"          # the only GitHub account whose issues and comments count
+USER = "amlelephant"           # the Linux account that owns /srv/hq and the gh login
+REPO = Path("/srv/hq")
+WORK = Path("/srv/hq-work")    # throwaway copies of the repo, one per issue
+STATE = Path("/var/lib/hq-github")
+TOKEN = Path("/etc/hq-github/claude-token")   # from `claude setup-token`, root-only
+IMAGE = "hq-claude-worker:1"
+OFFER = Path("/srv/hq/shared/deploy/offer.json")
+WANT = Path("/srv/hq/shared/deploy-in/want")
+RESULT = Path("/var/lib/hq-status/deploy.json")
+NOTICES = Path("/srv/hq/shared/jobs")          # the assistant reads job records here and texts him about failed ones
+LOG = Path("/var/log/hq-deploy.log")
+MARK = "<!-- hq-claude -->"                    # on every comment this script writes, so it can tell them from his
+NAME = "Aiden"
+EMAIL = "78059877+amlelephant@users.noreply.github.com"   # GitHub's private address for his account
+LABELS = {"working": ("claude: working", "fbca04"), "pr": ("claude: PR open", "0e8a16"),
+          "needs": ("claude: needs you", "d93f0b"), "skip": ("claude: skip", "cccccc")}
+
+# what makes a change live. Order matters: the chat installer restarts the assistant, so it goes last.
+INSTALLERS = [
+    ("stacks/web-chat/", "stacks/web-chat/install.sh"),
+    ("stacks/dashboard/", "stacks/dashboard/install.sh"),
+    ("stacks/satisfactory/compose.yaml", "stacks/satisfactory/install.sh"),
+    ("stacks/satisfactory/install.sh", "stacks/satisfactory/install.sh"),
+    ("stacks/satisfactory/", "stacks/satisfactory/install-switch.sh"),
+    ("setup/admin/", "setup/admin/install.sh"),
+    ("setup/calendar/", "setup/calendar/install.sh"),
+    ("setup/fitness/", "setup/fitness/install.sh"),
+    ("setup/meals/", "setup/meals/install.sh"),
+    ("setup/look/", "setup/look/install.sh"),
+    ("setup/jobs/", "setup/jobs/install.sh"),
+    ("setup/lights/", "setup/lights/install.sh"),
+    ("setup/ops/hq-status", "setup/ops/install-status.sh"),
+    ("setup/ops/install-status.sh", "setup/ops/install-status.sh"),
+    ("setup/ops/guard/", "setup/ops/guard/install.sh"),
+    ("setup/ops/", "setup/ops/install.sh"),
+    ("setup/github/", "setup/github/install.sh"),
+    ("lab/install.sh", "lab/install.sh"),
+    ("face/", "stacks/chat/install.sh"),
+    ("stacks/chat/", "stacks/chat/install.sh"),
+]
+# the ones a yes to the assistant may run. Never this script's own installer, backups, disks or Docker itself: those stay
+# a deliberate sudo by hand.
+ONE_TAP = {"stacks/web-chat/install.sh", "stacks/dashboard/install.sh", "stacks/satisfactory/install.sh",
+           "stacks/satisfactory/install-switch.sh", "setup/admin/install.sh", "setup/calendar/install.sh",
+           "setup/fitness/install.sh", "setup/meals/install.sh", "setup/look/install.sh", "setup/jobs/install.sh",
+           "setup/lights/install.sh", "setup/ops/install-status.sh", "setup/ops/guard/install.sh", "lab/install.sh",
+           "stacks/chat/install.sh"}
+# never pushed to GitHub, whatever got committed: the assistant's own words, data, secrets
+PRIVATE_PATH = re.compile(r"(^|/)(private|shared|data|inbox)/|(^|/)\.env|persona(-short)?\.md$|portrait-seed\.md$|identity\.json$|"
+                          r"wheelhouse\.txt$|\.(db|sqlite3?|pem|key)$|(^|/)id_(rsa|ed25519)|^setup/bakeoff/|^lab/local\.yaml$")
+SECRET = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|"
+                    r"sk-ant-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|@gmail\.com")
+
+
+def log(*parts):
+    print(time.strftime("%F %T"), *parts, flush=True)
+
+
+def as_user(*cmd, cwd=REPO, check=True, input=None):
+    """Runs a command as amlelephant (git, gh). Root never touches the repo itself."""
+    prefix = [] if os.geteuid() != 0 else ["/usr/sbin/runuser", "-u", USER, "--"]  # full path: PATH below is the user's
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": f"/home/{USER}", "LANG": "C.UTF-8",
+           "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"}
+    got = subprocess.run(prefix + list(cmd), cwd=cwd, env=env, capture_output=True, text=True, input=input, timeout=600)
+    if check and got.returncode:
+        raise RuntimeError(f"{' '.join(cmd[:3])}: {(got.stderr or got.stdout).strip()[:300]}")
+    return got.stdout.strip()
+
+
+def git(*args, cwd=REPO, check=True):
+    return as_user("git", *args, cwd=cwd, check=check)
+
+
+def tailnet_names():
+    """hq's real Tailscale address and name: they must never reach the public repo."""
+    names = set()
+    try:
+        names.update(subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=10).stdout.split())
+        me = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10).stdout)
+        names.add(me["Self"]["DNSName"].rstrip("."))
+        names.add(me["Self"]["DNSName"].split(".")[1])  # the tailnet's own name
+    except (OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired):
+        pass
+    return {n for n in names if len(n) > 4}
+
+
+def her_name():
+    """The assistant's real name (face/identity.json, on hq only): it never goes public either."""
+    try:
+        name = json.loads((REPO / "face/identity.json").read_text())["name"]
+        return name if re.fullmatch(r"[A-Za-z][A-Za-z0-9]{1,30}", name) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def leaks(base, head, cwd=REPO, extra=()):
+    """Why a range of commits must not go public, or None. Paths that should never be in git, secret-shaped text,
+    hq's real tailnet names, the assistant's real name, or any extra strings (the Claude token)."""
+    paths = [p for p in git("diff", "--name-only", f"{base}..{head}", cwd=cwd).splitlines() if p]
+    bad = [p for p in paths if PRIVATE_PATH.search(p)]
+    if bad:
+        return f"files that stay on hq: {', '.join(bad[:5])}"
+    added = "\n".join(l[1:] for l in git("diff", "-U0", f"{base}..{head}", cwd=cwd).splitlines()
+                      if l.startswith("+") and not l.startswith("+++"))
+    if SECRET.search(added):
+        return "something shaped like a secret or a real email address"
+    name = her_name()
+    messages = git("log", "--format=%B", f"{base}..{head}", cwd=cwd)
+    if name and re.search(rf"\b{re.escape(name)}\b", added + "\n" + messages, re.I):
+        return "the assistant's real name"
+    for name in [*tailnet_names(), *extra]:
+        if name and name in added:
+            return "hq's real tailnet address or name" if name not in extra else "the Claude token"
+    return None
+
+
+def notice(what, key):
+    """Tells the assistant to text him about a problem, once per key: a job-style record she already knows how to read."""
+    seen = Path.home() / ".local/state/hq-github/told"
+    seen.parent.mkdir(parents=True, exist_ok=True)
+    told = set(seen.read_text().split()) if seen.exists() else set()
+    if key in told:
+        return
+    now = time.time()
+    job = {"id": "gh" + secrets.token_hex(4), "name": "github sync", "made": now, "started": now, "ended": now,
+           "state": "failed", "note": what, "gpu": False}
+    try:
+        tmp = NOTICES / f".{job['id']}.tmp"
+        tmp.write_text(json.dumps(job))
+        tmp.chmod(0o640)
+        tmp.replace(NOTICES / f"{job['id']}.json")
+    except OSError as e:
+        log("couldn't leave the assistant a notice:", e)
+    seen.write_text(" ".join(sorted(told | {key})[-200:]))
+    log("notice:", what)
+
+
+def installers_for(paths):
+    """The installers a set of changed files needs, in a safe order. Tests and docs need none."""
+    need = []
+    for path in paths:
+        name = path.rsplit("/", 1)[-1]
+        if name.startswith("test_") or name in ("README.md", "AGENT.md", "RESTORE.md", "CLAUDE.md", ".gitignore"):
+            continue
+        for prefix, installer in INSTALLERS:
+            if path.startswith(prefix):
+                if installer not in need:
+                    need.append(installer)
+                break
+    order = [i for _, i in INSTALLERS]
+    return sorted(need, key=order.index)
+
+
+# ---- sync (as amlelephant) ----
+
+def sync():
+    if os.geteuid() == 0:
+        sys.exit("sync runs as amlelephant, not root")
+    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    if branch != "main":
+        return notice(f"/srv/hq is on branch {branch}, not main, so i'm not syncing it with github", f"branch-{branch}")
+    git("fetch", "--quiet", "origin")
+    local, remote = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+    if local == remote:
+        return
+    base = git("merge-base", local, remote)
+    if base == local:  # merged on GitHub: bring it here
+        got = as_user("git", "merge", "--ff-only", "--quiet", "origin/main", check=False)
+        if git("rev-parse", "HEAD") != remote:
+            return notice("merged code is waiting on github, but files changed on hq are in the way. "
+                          f"see: git -C /srv/hq status ({got[:120]})", f"ff-{remote}")
+        changed = git("diff", "--name-only", f"{local}..{remote}").splitlines()
+        merged = []
+        for entry in git("log", "--first-parent", "--format=%s%x1f%b%x1e", f"{local}..{remote}").split("\x1e")[:5]:
+            subject, _, body = entry.strip().partition("\x1f")
+            pr = re.match(r"Merge pull request (#\d+) from \S+", subject)  # the PR's title is the body's first line
+            merged.append(f"{pr.group(1)} {(body.strip().splitlines() or [''])[0]}".strip() if pr else subject)
+        merged = [m for m in merged if m]
+        need = installers_for(changed)
+        log(f"pulled {len(changed)} changed files; installers needed: {need or 'none'}")
+        if need:
+            offer = {"sha": remote, "merged": merged, "installers": [i for i in need if i in ONE_TAP],
+                     "manual": [i for i in need if i not in ONE_TAP], "made": time.time()}
+            tmp = OFFER.with_name(".offer.tmp")
+            tmp.write_text(json.dumps(offer))
+            tmp.chmod(0o640)
+            tmp.replace(OFFER)
+        return
+    if base == remote:  # hq's own commits: publish them, unless something private slipped in
+        why = leaks(remote, local)
+        if why:
+            return notice(f"i didn't push hq's new commits to the public repo: {why}. fix the commit, then it goes",
+                          f"leak-{local}")
+        as_user("git", "push", "--quiet", "origin", "HEAD:main")
+        log("pushed hq's commits")
+        return
+    notice("hq and github both changed main. to fix: cd /srv/hq && git pull --rebase && git push", f"split-{remote}")
+
+
+# ---- issues (root) ----
+
+def labels():
+    for name, color in LABELS.values():
+        as_user("gh", "label", "create", name, "--repo", GH_REPO, "--color", color, "--force",
+                "--description", "set by hq-github", check=False)
+
+
+def comment(number, text):
+    as_user("gh", "issue", "comment", str(number), "--repo", GH_REPO, "--body-file", "-", input=f"{MARK}\n{text}")
+
+
+def relabel(number, want):
+    have = [l for l in (v[0] for v in LABELS.values()) if l != LABELS["skip"][0]]
+    args = ["gh", "issue", "edit", str(number), "--repo", GH_REPO]
+    for label in have:
+        args += ["--remove-label", label] if label != want else ["--add-label", label]
+    as_user(*args, check=False)
+
+
+def pick(tried=()):
+    """The next issue to work on: (issue, why, his comments, (number, trigger)), or None. Only his issues and his
+    comments count, and nothing is tried twice for the same reason."""
+    got = json.loads(as_user("gh", "issue", "list", "--repo", GH_REPO, "--state", "open", "--limit", "30",
+                             "--json", "number,title,author,labels,updatedAt"))
+    for issue in sorted(got, key=lambda i: i["number"]):
+        if issue["author"]["login"] != OWNER:
+            continue
+        names = {l["name"] for l in issue["labels"]}
+        if LABELS["skip"][0] in names:
+            continue
+        full = json.loads(as_user("gh", "issue", "view", str(issue["number"]), "--repo", GH_REPO,
+                                  "--json", "number,title,body,comments"))
+        mine = [c for c in full["comments"] if c["author"]["login"] == OWNER and MARK not in c["body"]]
+        ours = [c for c in full["comments"] if MARK in c["body"]]
+        if not names & {v[0] for v in LABELS.values()}:
+            if (issue["number"], "new") not in tried:
+                return full, "new", mine, (issue["number"], "new")
+            continue
+        if LABELS["working"][0] in names:
+            stuck = ours and time.time() - parse_time(ours[-1]["createdAt"]) > 3 * 3600
+            if stuck or not ours:
+                relabel(issue["number"], LABELS["needs"][0])
+            continue
+        if mine and (not ours or parse_time(mine[-1]["createdAt"]) > parse_time(ours[-1]["createdAt"])):
+            key = (issue["number"], mine[-1]["createdAt"])
+            if key not in tried:
+                return full, "answer", mine, key
+    return None
+
+
+def parse_time(stamp):
+    from datetime import datetime
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+PROMPT = """You're fixing a GitHub issue in Aiden's home server repo (github.com/{repo}). The repo is checked out in
+/work. It's a throwaway copy: nothing here is live, and you can't break the server from here. Read /work/CLAUDE.md first.
+
+Issue #{number}: {title}
+
+{body}
+{thread}
+How to work:
+- Make the smallest change that does what the issue asks, in the style of the code around it.
+- Run the tests that cover what you changed (CLAUDE.md says how) and make them pass. Tests use made-up data only.
+- Never touch .github/, .gitignore, setup/github/, or anything about secrets, SSH, Tailscale or the firewall.
+- You can't run git, sudo, docker or installers, and you don't need to: when you finish, your changes become a pull
+  request that Aiden reviews and merges, and hq installs it when he says so.
+- If the issue is unclear, too big for this, or needs something you can't do here, change nothing and say exactly
+  what you need from him.
+
+End with a short note to Aiden in plain words: what you changed and why, and which tests you ran and how they went.
+"""
+
+
+def issues():
+    if os.geteuid() != 0:
+        sys.exit("issues runs as root (it starts the sandbox container)")
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    with open(STATE / "issues.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # the last one is still working
+        repo_id = as_user("gh", "repo", "view", GH_REPO, "--json", "id", "-q", ".id")
+        made = STATE / "labels-made"
+        if not made.exists() or made.read_text() != repo_id:  # a new or re-made repo needs its labels again
+            labels()
+            made.write_text(repo_id)
+        tried = Tried(STATE / "tried.json", repo_id)
+        got = pick(tried)
+        if got:
+            tried.add(*got[3])  # before working, so a failure can never make it try the same thing every 2 minutes
+            work_on(*got[:3])
+
+
+class Tried:
+    """What it already worked on: one try per new issue and per reply of his, whatever the labels say."""
+    def __init__(self, path, repo_id):
+        self.path, self.repo = path, repo_id
+        try:
+            self.all = json.loads(path.read_text())
+        except (OSError, ValueError):
+            self.all = {}
+        self.mine = set(self.all.get(repo_id, []))
+
+    def __contains__(self, key):
+        return f"{key[0]}:{key[1]}" in self.mine
+
+    def add(self, number, trigger):
+        self.mine.add(f"{number}:{trigger}")
+        self.all = {self.repo: sorted(self.mine)[-500:]}  # only the current repo counts
+        tmp = self.path.with_name(".tried.tmp")
+        tmp.write_text(json.dumps(self.all))
+        tmp.replace(self.path)
+
+
+def work_on(issue, why, mine):
+    number = issue["number"]
+    branch = f"issue-{number}"
+    tree = WORK / branch
+    log(f"issue #{number} ({why})")
+    relabel(number, LABELS["working"][0])
+    comment(number, "On it. Claude Code is working on this in a sandbox; a pull request or a question comes next.")
+    try:
+        git("fetch", "--quiet", "origin")
+        git("worktree", "prune")
+        if tree.exists():
+            git("worktree", "remove", "--force", str(tree), check=False)
+        exists = git("ls-remote", "--heads", "origin", branch)
+        start = f"origin/{branch}" if exists else "origin/main"
+        git("worktree", "add", "--quiet", "-B", branch, str(tree), start)
+        for key, value in (("user.name", NAME), ("user.email", EMAIL)):
+            git("config", key, value, cwd=tree)
+        thread = "".join(f"\nAiden, later: {c['body']}\n" for c in mine)
+        if why == "answer":
+            thread = "\nYou worked on this before" + (" (your pull request is open)" if exists else "") + \
+                     ". Since then he said:\n" + thread
+        prompt = PROMPT.format(repo=GH_REPO, number=number, title=issue["title"], body=issue["body"] or "(no details)",
+                               thread=thread)
+        before = git("rev-parse", "HEAD", cwd=tree)
+        note = sandbox(tree, prompt, number)
+        git("add", "-A", cwd=tree)
+        staged = git("diff", "--cached", "--name-only", cwd=tree).splitlines()
+        token = TOKEN.read_text().strip() if TOKEN.exists() else ""
+        if not staged:
+            relabel(number, LABELS["needs"][0])
+            return comment(number, scrub(note, token) or "I couldn't make a change for this. Can you say more?")
+        off_limits = [p for p in staged if p.startswith((".github/", "setup/github/")) or p == ".gitignore"]
+        if off_limits:
+            relabel(number, LABELS["needs"][0])
+            return comment(number, "The change touched files I'm not allowed to change on my own "
+                                   f"({', '.join(off_limits)}), so I didn't open a pull request. "
+                                   "That needs a session on hq.")
+        git("commit", "--quiet", "-m", f"#{number}: {issue['title'][:60]}\n\n"
+            "Co-Authored-By: Claude <noreply@anthropic.com>", cwd=tree)
+        why_not = leaks(before, "HEAD", cwd=tree, extra=[token])
+        if why_not:
+            relabel(number, LABELS["needs"][0])
+            return comment(number, f"I made a change but didn't push it: it contains {why_not}. "
+                                   "It needs a look on hq.")
+        git("push", "--quiet", "origin", f"HEAD:refs/heads/{branch}", cwd=tree)
+        need = installers_for(git("diff", "--name-only", "origin/main...HEAD", cwd=tree).splitlines())
+        live = ("\n\nAfter you merge, these make it live: " + ", ".join(f"`{i}`" for i in need) +
+                ". The assistant will offer to run them.") if need else "\n\nNothing to install after merging."
+        body = f"{MARK}\nCloses #{number}\n\n{scrub(note, token)}{live}"
+        prs = json.loads(as_user("gh", "pr", "list", "--repo", GH_REPO, "--head", branch, "--json", "number"))
+        if prs:
+            comment(prs[0]["number"], f"Updated after your reply on #{number}.\n\n{scrub(note, token)}")
+        else:
+            as_user("gh", "pr", "create", "--repo", GH_REPO, "--base", "main", "--head", branch,
+                    "--title", f"#{number}: {issue['title'][:70]}", "--body-file", "-", input=body)
+        relabel(number, LABELS["pr"][0])
+        comment(number, "Pull request is up. Review and merge it when you're happy.")
+    except Exception as e:
+        log(f"issue #{number} failed: {e}")
+        relabel(number, LABELS["needs"][0])
+        comment(number, f"Something went wrong on hq while working on this ({type(e).__name__}). "
+                        "Details: sudo journalctl -u hq-issues -n 50")
+    finally:
+        git("worktree", "remove", "--force", str(tree), check=False)
+
+
+def scrub(text, token):
+    text = (text or "").replace(token, "[hidden]") if token else (text or "")
+    return text.strip()[:6000]
+
+
+def sandbox(tree, prompt, number):
+    """Claude Code in a container that sees only this copy of the repo. Returns its note to Aiden."""
+    if not TOKEN.exists():
+        raise RuntimeError("no Claude token: sudo bash /srv/hq/setup/github/install.sh")
+    claude = Path(os.path.realpath(f"/home/{USER}/.local/bin/claude"))
+    prompt_file = STATE / f".prompt-{number}"  # root's own folder: never write as root where others can
+    env_file = STATE / f".env-{number}"
+    name = f"hq-issue-{number}"
+    try:
+        prompt_file.write_text(prompt)
+        os.chmod(prompt_file, 0o644)
+        old = os.umask(0o077)
+        env_file.write_text(f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN.read_text().strip()}\n")
+        os.umask(old)
+        cmd = ["docker", "run", "--rm", "--name", name, "--user", "1000:1000", "--read-only",
+               "--tmpfs", "/tmp:rw,size=1g", "--tmpfs", "/home/worker:rw,size=1g,uid=1000,gid=1000",
+               "--env-file", str(env_file), "-e", "HOME=/home/worker", "-e", "IS_SANDBOX=1",
+               "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "6g", "--cpus", "6",
+               "--pids-limit", "1024",
+               "-v", f"{tree}:/work", "-v", f"{prompt_file}:/prompt.md:ro", "-v", f"{claude}:/usr/local/bin/claude:ro",
+               "-w", "/work", IMAGE, "sh", "-c",
+               "claude -p --model opus --output-format json --dangerously-skip-permissions < /prompt.md"]
+        try:
+            got = subprocess.run(cmd, capture_output=True, text=True, timeout=45 * 60)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["docker", "kill", name], capture_output=True)
+            return "I ran out of time (45 minutes) before finishing. Smaller pieces would help."
+        try:
+            out = json.loads(got.stdout)
+            return out.get("result") or ""
+        except ValueError:
+            log("sandbox said:", (got.stderr or got.stdout)[-400:])
+            raise RuntimeError("Claude Code didn't finish")
+    finally:
+        for f in (prompt_file, env_file):
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                pass
+
+
+# ---- deploy (root) ----
+
+def deploy():
+    if os.geteuid() != 0:
+        sys.exit("deploy runs as root")
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    try:
+        want = WANT.read_text().strip()
+        WANT.unlink()
+    except OSError:
+        return
+    result = {"sha": want, "at": time.time(), "ok": False, "ran": []}
+
+    def done(**values):
+        result.update(values, at=time.time())
+        tmp = RESULT.with_name(".deploy.tmp")
+        tmp.write_text(json.dumps(result))
+        tmp.chmod(0o644)
+        tmp.replace(RESULT)
+        log("deploy:", json.dumps(result))
+
+    if not re.fullmatch(r"[0-9a-f]{40}", want):
+        return done(why="that wasn't a commit id")
+    try:
+        head, remote = git("rev-parse", "HEAD"), git("rev-parse", "origin/main")
+        if not (head == remote == want):
+            return done(why="hq isn't at the merged commit any more (something changed since); nothing ran")
+        if git("status", "--porcelain"):
+            return done(why="files on hq differ from github; nothing ran")
+        last_file = STATE / "deployed"
+        last = last_file.read_text().strip() if last_file.exists() else ""
+        if not re.fullmatch(r"[0-9a-f]{40}", last):
+            return done(why="no record of the last install; run this one by hand once")
+        need = installers_for(git("diff", "--name-only", f"{last}..{want}").splitlines())
+        allowed = [i for i in need if i in ONE_TAP]
+        manual = [i for i in need if i not in ONE_TAP]
+        for installer in allowed:
+            with open(LOG, "a") as out:
+                out.write(f"\n==== {time.strftime('%F %T')} {installer} at {want[:10]}\n")
+                out.flush()
+                got = subprocess.run(["bash", str(REPO / installer)], stdout=out, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, timeout=40 * 60)
+            result["ran"].append(installer)
+            if got.returncode:
+                return done(why=f"{installer} failed", manual=manual)
+        last_file.write_text(want)
+        done(ok=True, manual=manual, why=("still needs by hand: " + ", ".join(manual)) if manual else "")
+    except Exception as e:
+        done(why=f"{type(e).__name__}: {str(e)[:150]}")
+
+
+if __name__ == "__main__":
+    jobs = {"sync": sync, "issues": issues, "deploy": deploy}
+    if len(sys.argv) != 2 or sys.argv[1] not in jobs:
+        sys.exit(__doc__)
+    jobs[sys.argv[1]]()

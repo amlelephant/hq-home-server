@@ -1,0 +1,8 @@
+[Unit]
+Description=hq: install merged code he said yes to
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-github deploy
+TimeoutStartSec=3h

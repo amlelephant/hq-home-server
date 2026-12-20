@@ -1,0 +1,93 @@
+#!/usr/bin/python3 -I
+"""Root, every 5 minutes (hq-satisfactory-idle.timer). Turns the Satisfactory server off after IDLE minutes with nobody
+on, so its memory goes back to the assistant. Asks the server itself how many are playing (its HTTPS API, passwordless login).
+If it can't tell, it never turns it off: a wrong "nobody's on" would kick people.
+
+Writes /var/lib/hq-status/satisfactory-players.json {"players", "empty_since", "at"} for the status row.
+"""
+import json
+import ssl
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+IDLE = 30 * 60
+API = "https://@HQ_IP@:7777/api/v1"  # the installer fills in hq's Tailscale address
+CONTAINER = "satisfactory-satisfactory-1"
+APP = "/opt/hq/satisfactory/compose.yaml"
+STATE = Path("/var/lib/hq-status/satisfactory-players.json")
+ENV = {"PATH": "/usr/bin:/bin", "DOCKER_CONFIG": "/nonexistent"}
+
+
+def running_for():
+    """Seconds the container has been up, or None if it isn't running."""
+    out = subprocess.run(["/usr/bin/docker", "inspect", "-f", "{{.State.Running}} {{.State.StartedAt}}", CONTAINER],
+                         capture_output=True, text=True, timeout=10, env=ENV)
+    parts = out.stdout.split()
+    if out.returncode or not parts or parts[0] != "true":
+        return None
+    started = subprocess.run(["/usr/bin/date", "-d", parts[1], "+%s"], capture_output=True, text=True, timeout=5)
+    return time.time() - int(started.stdout.strip()) if started.returncode == 0 else 0
+
+
+def call(function, data=None, token=None):
+    body = json.dumps({"function": function, **({"data": data} if data else {})}).encode()
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE  # its own self-signed certificate, on hq itself
+    with urllib.request.urlopen(urllib.request.Request(API, body, headers), timeout=10, context=context) as r:
+        return json.load(r)
+
+
+def find(value, key):
+    if isinstance(value, dict):
+        if key in value:
+            return value[key]
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            got = find(item, key)
+            if got is not None:
+                return got
+    return None
+
+
+def players():
+    """How many are on, or None if the server won't say."""
+    try:
+        token = find(call("PasswordlessLogin", {"MinimumPrivilegeLevel": "Client"}), "authenticationToken")
+        count = find(call("QueryServerState", token=token), "numConnectedPlayers")
+        return int(count) if count is not None else None
+    except Exception:
+        return None
+
+
+def main():
+    now = time.time()
+    try:
+        old = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        old = {}
+    up = running_for()
+    if up is None:
+        state = {"players": None, "empty_since": None, "at": now}
+    else:
+        count = players()
+        empty = old.get("empty_since") if count == 0 else None
+        if count == 0 and not empty:
+            empty = now
+        state = {"players": count, "empty_since": empty, "at": now}
+        if count == 0 and empty and now - empty >= IDLE and up >= IDLE:
+            subprocess.run(["/usr/bin/docker", "compose", "-f", APP, "stop"], timeout=240, env=ENV, check=False)
+            print("satisfactory: nobody on for 30 minutes, turned off")
+            state = {"players": None, "empty_since": None, "at": now}
+            subprocess.run(["/usr/bin/systemctl", "start", "hq-status.service"], timeout=60, check=False)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.chmod(0o644)
+    tmp.replace(STATE)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+[Unit]
+Description=hq backup and restore test
+After=docker.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-backup
+ExecStopPost=-/usr/bin/systemctl start --no-block hq-status.service
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=6h

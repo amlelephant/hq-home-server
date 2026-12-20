@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for workout photos from the assistant
+
+[Path]
+DirectoryNotEmpty=/srv/hq/shared/workouts/in
+
+[Install]
+WantedBy=paths.target

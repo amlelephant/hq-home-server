@@ -1,0 +1,32 @@
+# The assistant's Matrix server. Reachable only over Tailscale. Installed by install.sh.
+[global]
+# permanent: every account and room is named after this
+server_name = "@HQ_NAME@"
+database_path = "/var/lib/tuwunel"
+database_backup_path = "/backup"
+database_backups_to_keep = 3
+admin_signal_execute = ["server backup-database"]
+admin_execute_errors_ignore = true
+address = "0.0.0.0"  # inside the container. Docker publishes it on 127.0.0.1 only
+port = 8008
+
+# two accounts, made by install.sh. nobody signs up and no other server connects
+allow_registration = false
+registration_shared_secret_file = "/secrets/registration"
+grant_admin_to_first_user = false
+allow_guest_registration = false
+allow_federation = false
+federate_admin_room = false
+trusted_servers = []
+startup_netburst = false
+
+# no end-to-end encryption: both ends are hq and Aiden, and everything between is already
+# encrypted by Tailscale and HTTPS
+allow_encryption = false
+# deleted means deleted (the default keeps originals for 60 days)
+save_unredacted_events = false
+log = "warn"
+db_pool_max_workers = 256
+
+[global.well_known]
+client = "https://@HQ_NAME@"

@@ -1,0 +1,24 @@
+[Unit]
+Description=Apply a file change Aiden approved in chat (as Aiden, never root)
+
+[Service]
+Type=oneshot
+User=amlelephant
+Group=amlelephant
+ExecStart=/usr/local/bin/hq-edit
+StateDirectory=hq-edit
+StateDirectoryMode=0700
+UMask=0022
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/srv/hq /home/amlelephant /srv/media
+InaccessiblePaths=-/srv/hq/private -/home/amlelephant/.ssh -/home/amlelephant/.gnupg -/home/amlelephant/.claude -/home/amlelephant/.claude.json -/home/amlelephant/.config
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+TimeoutStartSec=2min

@@ -1,0 +1,519 @@
+#!/usr/bin/python3 -I
+"""lab: your projects on hq, in one place.
+
+  lab ls               every project, and whether its code and data are here
+  lab status           disks, GPU, backups, sync, jobs
+  lab setup <name>     clone it, make its data folder, link the data folders into the clone (safe to re-run)
+  lab new <name>       a new private GitHub repo, set up here, added to projects.yaml
+  lab sync             set up Syncthing on hq: tailnet only, and a folder for each `sync:` entry (safe to re-run)
+  lab sync laptop ID   let the laptop in (ID from its Syncthing: Actions > Show ID) and share the folders with it
+  lab env <name>       make the project's Python environment (.venv in its clone) from its requirements.txt
+  lab run <name> [--cpu] [--in FOLDER] [--name LABEL] -- COMMAND...
+                       a long job: runs in the background (survives logging out), one at a time, logs to
+                       /srv/data/<name>/jobs/<time>/, and the assistant texts you when it ends. Uses the GPU unless --cpu
+                       (the assistant's model pauses meanwhile). `python` means the project's .venv.
+  lab jobs [name]      recent jobs and how they went
+  lab logs ID [-f]     a job's output (-f keeps following it)
+  lab issues [name]    open GitHub issues; the ones labeled `claude` (meant for Claude Code) first, with a *
+  lab work <name>      a tmux session in the project's folder with Claude Code running; leave it with Ctrl-b d,
+                       come back with the same command (it keeps working while you're gone)
+  lab protect <name>   on GitHub: main only changes through pull requests (no direct pushes, no force-pushes)
+
+The project list is projects.yaml next to this file (~/lab/projects.yaml).
+From the laptop: ssh hq lab status
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+HERE = Path(os.path.realpath(__file__)).parent
+REGISTRY = HERE / "projects.yaml"
+OWNER = "amlelephant"
+# commits made on hq show as yours on GitHub, without your real email (GitHub's private address for your account)
+AUTHOR = ("Aiden", "78059877+amlelephant@users.noreply.github.com")
+LABEL = ("claude", "5319e7", "Meant for Claude Code: branch, PR, Aiden merges")
+STATUS = Path("/var/lib/hq-status/status.json")   # written every minute by hq-status (disks, backup, GPU temp)
+GPU = Path("/var/lib/hq-status/gpu.json")         # whether the assistant's model is paused for a job
+JOBS = Path("/srv/hq/shared/jobs")                 # hq-job's job records
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+
+# Syncthing: only over Tailscale, never through public relays or discovery servers
+LOCAL = HERE / "local.yaml"                   # this machine's own names, kept out of git: laptop: <its Tailscale name>
+
+
+def tailscale_ip(name=None):
+    got = subprocess.run(["tailscale", "ip", "-4", *([name] if name else [])], capture_output=True, text=True).stdout.split()
+    return got[0] if got else None
+
+
+HQ_ADDRESS = tailscale_ip() or "127.0.0.1"
+LAPTOP = ((yaml.safe_load(LOCAL.read_text()) or {}) if LOCAL.is_file() else {}).get("laptop", "laptop")  # also its Syncthing name
+DEVICE_ID = re.compile(r"^[A-Z2-7]{7}(-[A-Z2-7]{7}){7}$")
+KEEP_VERSIONS = str(365 * 24 * 3600)          # a year of old versions of anything changed, in .stversions
+SYNCTHING_CONFIGS = (Path.home() / ".local/state/syncthing/config.xml", Path.home() / ".config/syncthing/config.xml")
+
+
+def projects():
+    return (yaml.safe_load(REGISTRY.read_text()) or {}).get("projects") or {}
+
+
+def size(path):
+    """Disk use of a folder, like du -sh. Fast enough for tens of GB."""
+    try:
+        out = subprocess.run(["du", "-sh", "--", str(path)], capture_output=True, text=True, timeout=60).stdout
+        return out.split()[0] if out else "?"
+    except subprocess.TimeoutExpired:
+        return "big"
+
+
+def git(code, *args):
+    got = subprocess.run(["git", "-C", str(code), *args], capture_output=True, text=True)
+    return got.stdout.strip() if got.returncode == 0 else ""
+
+
+def ls():
+    for name, p in projects().items():
+        code, data = Path(p["code"]), Path(p.get("data") or "")
+        here = (code / ".git").is_dir()
+        last = git(code, "log", "-1", "--format=%cr: %s") if here else "not cloned (lab setup " + name + ")"
+        print(f"{name}\n  repo  https://github.com/{p['repo']}\n  code  {code}  {last[:70]}")
+        if p.get("data"):
+            print(f"  data  {data}  {size(data) if data.is_dir() else 'not made yet'}")
+        print(f"  jobs  on {p.get('jobs_on', 'hq')}")
+
+
+def status():
+    try:
+        s = json.loads(STATUS.read_text())
+        old = time.time() - s.get("time", 0) > 300
+        print("disks   main " + s["ssd"]["text"] + ", second disk " + s["media"]["text"] + ("  (status is stale)" if old else ""))
+        print("backup  last good one: " + s["backup"]["text"] + ("" if s["backup"].get("state") == 1 else "  <- PROBLEM"))
+    except (OSError, ValueError, KeyError):
+        print("disks   unknown (hq-status isn't writing /var/lib/hq-status/status.json)")
+    free = shutil.disk_usage("/srv").free / 1e9
+    if free < 30:
+        print(f"        warning: only {free:.0f} GB left for code and data")
+    try:
+        got = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
+        name, used, total, busy = [x.strip() for x in got.splitlines()[0].split(",")]
+        paused = json.loads(GPU.read_text()).get("paused") if GPU.is_file() else False
+        print(f"gpu     {name}, {used} of {total} MB used, {busy}% busy"
+              + ("  (chat model paused for a job)" if paused else "  (the chat model holds about 6 GB)"))
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        print("gpu     unknown")
+    sync_status()
+    running = []
+    for f in sorted(JOBS.glob("*.json")) if JOBS.is_dir() else []:
+        try:
+            job = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if job.get("state") in ("running", "waiting", "pausing chat"):
+            running.append(f"{job.get('name', f.stem)} ({job['state']})")
+    print("jobs    " + (", ".join(running) if running else "none running") + "   (hq-job list for more)")
+
+
+def setup(name):
+    p = projects().get(name)
+    if not p:
+        sys.exit(f"no project called {name} in {REGISTRY}")
+    code = Path(p["code"])
+    if not (code / ".git").is_dir():
+        if code.exists() and any(code.iterdir()):
+            sys.exit(f"{code} has files but isn't a git clone. Move them aside first; lab won't touch them.")
+        print(f"cloning {p['repo']} into {code}")
+        url = f"https://github.com/{p['repo']}.git"
+        if shutil.which("gh") and subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0:
+            url = p["repo"]  # gh knows how to fetch private repos
+            subprocess.run(["gh", "repo", "clone", url, str(code)], check=True)
+        else:
+            subprocess.run(["git", "clone", url, str(code)], check=True)
+    if not p.get("data"):
+        github(name, p, code)
+        print("no data folder for this one: done")
+        return
+    data = Path(p["data"])
+    data.mkdir(parents=True, exist_ok=True)
+    for rel in p.get("linked") or []:
+        inside, real = code / rel, data / rel
+        real.mkdir(parents=True, exist_ok=True)
+        if inside.is_symlink():
+            if os.path.realpath(inside) != str(real):
+                sys.exit(f"{inside} points somewhere else ({os.readlink(inside)}). Fix it by hand.")
+            continue
+        if inside.exists():
+            if inside.is_dir() and not any(inside.iterdir()):
+                inside.rmdir()
+            else:
+                sys.exit(f"{inside} already has files. Move them into {real} first (lab won't move data for you).")
+        inside.parent.mkdir(parents=True, exist_ok=True)
+        inside.symlink_to(real)
+        print(f"linked {rel} -> {real}")
+    # git would see each link as a new file (a "folder/" rule in .gitignore doesn't match a link), so hide
+    # them in this clone only: .git/info/exclude is never committed, so the repo itself is untouched
+    exclude = code / ".git/info/exclude"
+    have = exclude.read_text().splitlines() if exclude.is_file() else []
+    missing = [f"/{rel}" for rel in p.get("linked") or [] if f"/{rel}" not in have]
+    if missing:
+        exclude.parent.mkdir(exist_ok=True)
+        with open(exclude, "a") as f:
+            f.write("# data folders linked by lab setup\n" + "".join(m + "\n" for m in missing))
+    github(name, p, code)
+    print(f"{name} is set up: code in {code}, data in {data}")
+
+
+def github(name, p, code):
+    """The clone commits as you (private address), and the repo has the `claude` label."""
+    for key, value in zip(("user.name", "user.email"), AUTHOR):
+        if git(code, "config", "--local", key) != value:
+            subprocess.run(["git", "-C", str(code), "config", "--local", key, value], check=True)
+    if shutil.which("gh") and subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0:
+        have = subprocess.run(["gh", "label", "list", "-R", p["repo"], "--search", LABEL[0], "--json", "name", "-q", ".[].name"],
+                              capture_output=True, text=True).stdout.split()
+        if LABEL[0] not in have:
+            subprocess.run(["gh", "label", "create", LABEL[0], "-R", p["repo"], "--color", LABEL[1],
+                            "--description", LABEL[2]], check=True)
+            print(f"made the {LABEL[0]} label on {p['repo']}")
+
+
+def issues(argv):
+    if not shutil.which("gh"):
+        sys.exit("needs gh (sudo bash ~/lab/install.sh)")
+    for name, p in projects().items():
+        if argv and name != argv[0]:
+            continue
+        got = subprocess.run(["gh", "issue", "list", "-R", p["repo"], "--state", "open", "--limit", "50",
+                              "--json", "number,title,labels,updatedAt"], capture_output=True, text=True)
+        if got.returncode:
+            print(f"{name}: couldn't ask GitHub ({got.stderr.strip()[:80]})")
+            continue
+        found = json.loads(got.stdout)
+        mine = lambda i: LABEL[0] in {l["name"] for l in i["labels"]}
+        found.sort(key=lambda i: (not mine(i), -i["number"]))
+        print(f"{name}  ({sum(map(mine, found))} for claude, {len(found)} open)  https://github.com/{p['repo']}/issues")
+        for i in found:
+            print(f"  {'*' if mine(i) else ' '} #{i['number']:<4} {i['title'][:70]}")
+
+
+def work(name):
+    code = Path(project(name)["code"])
+    if not shutil.which("tmux"):
+        sys.exit("needs tmux")
+    if os.environ.get("TMUX"):
+        sys.exit("you're already inside tmux: Ctrl-b d to leave it first")
+    claude = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
+    # -A: attach if it's already running, so the same command takes you back to it
+    os.execvp("tmux", ["tmux", "new-session", "-A", "-s", name, "-c", str(code), f"{claude}; exec bash"])
+
+
+def protect(name):
+    repo = project(name)["repo"]
+    rules = {"required_status_checks": None, "enforce_admins": True, "restrictions": None,
+             "required_pull_request_reviews": {"required_approving_review_count": 0},
+             "allow_force_pushes": False, "allow_deletions": False, "required_linear_history": False}
+    got = subprocess.run(["gh", "api", "-X", "PUT", f"repos/{repo}/branches/main/protection", "--input", "-"],
+                         input=json.dumps(rules), capture_output=True, text=True)
+    if got.returncode:
+        sys.exit(f"GitHub said no: {got.stdout.strip()[:200] or got.stderr.strip()[:200]}")
+    print(f"main on {repo} now changes only through pull requests (you merge them on GitHub or with gh pr merge).\n"
+          f"Undo: gh api -X DELETE repos/{repo}/branches/main/protection")
+
+
+NEW_CLAUDE_MD = """# CLAUDE.md
+
+## How work gets done (issues -> pull requests)
+
+- Work comes from GitHub issues. Issues labeled `claude` are meant for Claude Code.
+- "Work on issue N": read it (`gh issue view N`), branch from an up-to-date `main` as `issue-N-short-name`,
+  commit, push the branch, and open a PR whose body says `Closes #N` (`gh pr create`).
+- **Never push to `main`. Never merge. Never force-push.** Aiden reviews and merges every PR.
+- On hq: code is in /srv/projects/{name}, big data in /srv/data/{name}. Long jobs: `lab run`. ~/lab/AGENT.md has the rest.
+
+## What this is
+
+(describe the project here)
+"""
+
+
+def new(name):
+    if not NAME.match(name):
+        sys.exit("names are lowercase letters, numbers and dashes")
+    if name in projects():
+        sys.exit(f"{name} is already in {REGISTRY}")
+    if not shutil.which("gh") or subprocess.run(["gh", "auth", "status"], capture_output=True).returncode:
+        sys.exit("lab new needs GitHub access first: see 'GitHub access' in ~/lab/README.md")
+    subprocess.run(["gh", "repo", "create", f"{OWNER}/{name}", "--private", "--add-readme"], check=True)
+    entry = (f"\n  {name}:\n    repo: {OWNER}/{name}\n    code: /srv/projects/{name}\n"
+             f"    data: /srv/data/{name}\n    linked: []\n    jobs_on: hq\n    services: []\n")
+    with open(REGISTRY, "a") as f:  # appended as text, so the comments in the file survive
+        f.write(entry)
+    setup(name)
+    code = Path(f"/srv/projects/{name}")
+    (code / "CLAUDE.md").write_text(NEW_CLAUDE_MD.format(name=name))
+    for step in (["add", "CLAUDE.md"], ["commit", "-q", "-m", "CLAUDE.md: how work gets done"], ["push", "-q"]):
+        subprocess.run(["git", "-C", str(code), *step], check=True)
+    print(f"next, when you're ready: lab protect {name}")
+
+
+# ---- jobs (built on hq-job, which does the one-at-a-time, GPU pausing and the assistant's text) ----
+
+def project(name):
+    p = projects().get(name)
+    if not p:
+        sys.exit(f"no project called {name} in {REGISTRY} (lab ls)")
+    return p
+
+
+def env(name):
+    code = Path(project(name)["code"])
+    reqs = code / "requirements.txt"
+    if not reqs.is_file():
+        sys.exit(f"{reqs} doesn't exist: nothing to install from")
+    venv = code / ".venv"
+    if not (venv / "bin/python").exists():
+        print(f"making {venv}")
+        subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+    print(f"installing {reqs} (the first time downloads a few GB for PyTorch)")
+    subprocess.run([str(venv / "bin/pip"), "install", "--upgrade", "pip"], check=True)
+    subprocess.run([str(venv / "bin/pip"), "install", "-r", str(reqs)], check=True)
+    check = ("import torch; ok = torch.cuda.is_available(); "
+             "print('torch', torch.__version__, '| CUDA works on', torch.cuda.get_device_name(0) if ok else 'NOTHING: no GPU')")
+    subprocess.run([str(venv / "bin/python"), "-c", check], cwd=code)
+
+
+def run(argv):
+    if len(argv) < 3 or "--" not in argv:
+        sys.exit(__doc__.strip())
+    name, flags, command = argv[0], argv[1:argv.index("--")], argv[argv.index("--") + 1:]
+    p = project(name)
+    code = Path(p["code"]).resolve()
+    use_gpu, where, label = True, code, None
+    while flags:
+        flag = flags.pop(0)
+        if flag == "--cpu":
+            use_gpu = False
+        elif flag == "--in" and flags:
+            where = (code / flags.pop(0)).resolve()
+            if code not in where.parents and where != code or not where.is_dir():
+                sys.exit(f"--in must be a folder inside {code}")
+        elif flag == "--name" and flags:
+            label = flags.pop(0)
+        else:
+            sys.exit(f"don't know {flag}\n\n{__doc__.strip()}")
+    if not command:
+        sys.exit("nothing to run after --")
+    stamp = time.strftime("%Y-%m-%d_%H%M%S")
+    base = Path(p.get("data") or code / ".lab") / "jobs"
+    base.mkdir(parents=True, exist_ok=True)
+    folder, n = base / stamp, 1
+    while True:  # two jobs started in the same second get their own folders
+        try:
+            folder.mkdir()
+            break
+        except FileExistsError:
+            n += 1
+            folder = base / f"{stamp}-{n}"
+    label = f"{name}: {label or ' '.join(command)[:50]}"
+    (folder / "command.txt").write_text(f"in {where}\n{' '.join(command)}\n")
+    venv = code / ".venv"
+    environment = dict(os.environ, PYTHONUNBUFFERED="1")  # output reaches the log as it happens, not at the end
+    if (venv / "bin/python").exists():
+        environment.update(VIRTUAL_ENV=str(venv), PATH=f"{venv}/bin:{os.environ.get('PATH', '')}")
+    else:
+        print(f"note: {name} has no .venv yet (lab env {name}), so python is the system one")
+    hq_job = ["hq-job", "run", *(["--gpu"] if use_gpu else []), "--name", label, "--log", str(folder / "output.log"),
+              "--", *command]
+    subprocess.run(hq_job, cwd=where, env=environment, check=True)
+    print(f"log: {folder}/output.log")
+
+
+def job_records():
+    out = []
+    for f in JOBS.glob("*.json") if JOBS.is_dir() else []:
+        try:
+            out.append(json.loads(f.read_text()))
+        except (OSError, ValueError):
+            pass
+    return sorted(out, key=lambda j: j.get("made", 0))
+
+
+def jobs(argv):
+    want = argv[0] if argv else None
+    shown = [j for j in job_records() if not want or j.get("name", "").startswith(f"{want}: ")][-15:]
+    for j in shown:
+        took = ""
+        if j.get("started"):
+            secs = (j.get("ended") or time.time()) - j["started"]
+            took = f"{int(secs // 3600)}h{int(secs % 3600 // 60):02d}m" if secs >= 3600 else f"{int(secs // 60)}m{int(secs % 60):02d}s"
+        code = f" (exit {j['code']})" if j.get("code") not in (None, 0) else ""
+        print(f"{j['id']}  {time.strftime('%b %d %H:%M', time.localtime(j['made']))}  {j['state'] + code:<16} {took:>7}  "
+              f"{'gpu ' if j.get('gpu') else '    '}{j.get('name', '')}")
+    if not shown:
+        print("no jobs yet")
+
+
+def logs(argv):
+    if not argv:
+        sys.exit("lab logs ID [-f]   (lab jobs shows the IDs)")
+    job = next((j for j in job_records() if j.get("id") == argv[0]), None)
+    if not job:
+        sys.exit(f"no job {argv[0]} (lab jobs shows them)")
+    log = Path(job.get("log") or Path.home() / "jobs" / f"{job['id']}.log")
+    if not log.exists():
+        sys.exit("no output yet")
+    if "-f" in argv[1:]:
+        os.execvp("tail", ["tail", "-n", "40", "-f", str(log)])
+    os.execvp("tail", ["tail", "-n", "100", str(log)])
+
+
+# ---- sync (Syncthing) ----
+
+def syncthing(method, path, body=None):
+    """Ask the local Syncthing (it runs as you, on 127.0.0.1 only) through its REST API."""
+    config = next((c for c in SYNCTHING_CONFIGS if c.is_file()), None)
+    if not config:
+        raise RuntimeError("Syncthing isn't installed yet: sudo bash ~/lab/install.sh")
+    gui = ET.parse(config).getroot().find("gui")
+    url = "http://" + gui.find("address").text + "/rest/" + path
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"X-API-Key": gui.find("apikey").text, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        got = r.read()
+    return json.loads(got) if got.strip() else None
+
+
+def ago(stamp):
+    """'3h ago' from Syncthing's time stamps; its zero time means never."""
+    if not stamp or stamp[:4] < "2000":  # Syncthing writes year 1 or 1970 for never
+        return "never"
+    stamp = re.sub(r"\.\d+", "", stamp).replace("Z", "+00:00")
+    secs = time.time() - datetime.fromisoformat(stamp).timestamp()
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if secs >= size:
+            return f"{int(secs // size)}{unit} ago"
+    return "just now"
+
+
+def synced():
+    """(folder id, project, folder inside the clone, where it really is on hq, kind) for every sync: entry."""
+    for name, p in projects().items():
+        for rel, kind in (p.get("sync") or {}).items():
+            if rel not in (p.get("linked") or []) or kind not in ("from-laptop", "both"):
+                sys.exit(f"{name}: sync entry {rel}: must be one of its linked folders, and from-laptop or both")
+            yield f"{name}-" + rel.replace("/", "-"), name, rel, Path(p["data"]) / rel, kind
+
+
+def laptop_id():
+    return next((d["deviceID"] for d in syncthing("GET", "config/devices") if d.get("name") == LAPTOP), None)
+
+
+def sync(argv):
+    me = syncthing("GET", "system/status")["myID"]
+    # tailnet only: listen on hq's Tailscale address, no relays, no discovery servers, no LAN broadcasts
+    syncthing("PATCH", "config/options", {
+        "listenAddresses": [f"tcp://{HQ_ADDRESS}:22000"], "globalAnnounceEnabled": False,
+        "localAnnounceEnabled": False, "relaysEnabled": False, "natEnabled": False,
+        "urAccepted": -1, "crashReportingEnabled": False, "autoUpgradeIntervalH": 0, "startBrowser": False})
+    syncthing("PATCH", "config/gui", {"address": "127.0.0.1:8384"})  # its web page: on hq itself only
+    for f in syncthing("GET", "config/folders"):  # the empty ~/Sync it makes on first start
+        empty = Path(f["path"]).expanduser()
+        if f["id"] == "default" and not any(empty.glob("[!.]*")):
+            syncthing("DELETE", "config/folders/default")
+            shutil.rmtree(empty / ".stfolder", ignore_errors=True)
+            try:
+                empty.rmdir()
+            except OSError:
+                pass
+    if argv:
+        if len(argv) != 2 or argv[0] != "laptop" or not DEVICE_ID.match(argv[1].upper()):
+            sys.exit("lab sync laptop XXXXXXX-XXXXXXX-... (8 groups of 7, from the laptop's Syncthing: Actions > Show ID)")
+        ip = tailscale_ip(LAPTOP)
+        try:
+            syncthing("PUT", f"config/devices/{argv[1].upper()}", {
+                "deviceID": argv[1].upper(), "name": LAPTOP, "addresses": [f"tcp://{ip}:22000"] if ip else ["dynamic"],
+                "autoAcceptFolders": False, "introducer": False})
+        except urllib.error.HTTPError:
+            sys.exit("Syncthing says that ID isn't right (it has a built-in check). Copy it again from the laptop.")
+        print(f"the laptop is let in ({LAPTOP})")
+    laptop = laptop_id()
+    have = {f["id"]: f for f in syncthing("GET", "config/folders")}
+    for fid, name, rel, real, kind in synced():
+        real.mkdir(parents=True, exist_ok=True)
+        devices = [{"deviceID": me}] + ([{"deviceID": laptop}] if laptop else [])
+        # hq always takes what the laptop sends, never deletes because the laptop deleted, and keeps old versions
+        want = {"id": fid, "label": f"{name}: {rel}", "path": str(real), "type": "sendreceive", "devices": devices,
+                "ignoreDelete": True, "fsWatcherEnabled": True, "rescanIntervalS": 3600,
+                "versioning": {"type": "staggered", "params": {"maxAge": KEEP_VERSIONS}, "cleanupIntervalS": 3600}}
+        if fid in have:
+            syncthing("PATCH", f"config/folders/{fid}", want)
+        else:
+            syncthing("PUT", f"config/folders/{fid}", want)
+        side = "Send Only" if kind == "from-laptop" else "Send & Receive"
+        print(f"  {fid}  {real}   (on the laptop: {side})")
+    print(f"\nhq's Syncthing ID: {me}\nhq's address for the laptop: tcp://{HQ_ADDRESS}:22000")
+    if not laptop:
+        print("Next: the laptop steps in ~/lab/README.md, then: lab sync laptop <its ID>")
+
+
+def sync_status():
+    try:
+        laptop = laptop_id()
+        if not laptop:
+            print("sync    laptop not added yet (lab sync laptop <its ID>)")
+            return
+        link = syncthing("GET", "system/connections")["connections"].get(laptop, {})
+        seen = syncthing("GET", "stats/device").get(laptop, {}).get("lastSeen")
+        print("sync    laptop " + ("connected" if link.get("connected") else f"not connected, last seen {ago(seen)}"))
+        stats = syncthing("GET", "stats/folder")
+        for fid, name, rel, real, kind in synced():
+            st = syncthing("GET", f"db/status?folder={fid}")
+            state = "up to date" if st["state"] == "idle" and not st["needFiles"] else \
+                f"{st['state']}, {st['needFiles']} files to go" if st["needFiles"] else st["state"]
+            last = stats.get(fid, {}).get("lastFile", {}).get("at")
+            print(f"        {name} {rel}: {state}, last new file {ago(last)}")
+    except (RuntimeError, OSError, ValueError, KeyError) as e:
+        print(f"sync    {e}" if isinstance(e, RuntimeError) else f"sync    Syncthing isn't answering ({e.__class__.__name__})")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+    elif argv[0] == "ls":
+        ls()
+    elif argv[0] == "status":
+        status()
+    elif argv[0] == "sync":
+        sync(argv[1:])
+    elif argv[0] == "env" and len(argv) == 2:
+        env(argv[1])
+    elif argv[0] == "run":
+        run(argv[1:])
+    elif argv[0] == "jobs":
+        jobs(argv[1:])
+    elif argv[0] == "logs":
+        logs(argv[1:])
+    elif argv[0] == "issues":
+        issues(argv[1:])
+    elif argv[0] in ("work", "protect") and len(argv) == 2:
+        (work if argv[0] == "work" else protect)(argv[1])
+    elif argv[0] in ("setup", "new") and len(argv) == 2:
+        (setup if argv[0] == "setup" else new)(argv[1])
+    else:
+        sys.exit(f"don't know: lab {' '.join(argv)}\n\n{__doc__.strip()}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

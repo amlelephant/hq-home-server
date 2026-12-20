@@ -1,0 +1,16 @@
+# Web pages: the assistant and tasks
+
+`sudo bash /srv/hq/stacks/web-chat/install.sh` installs or updates it. Re-run it after editing `server.py`.
+
+https://hq.<your-tailnet>.ts.net/chat is the same room as Element, and https://hq.<your-tailnet>.ts.net/tasks is the task list.
+One sign-in covers both. Who gets in:
+
+1. The device has to be allowed onto hq by Tailscale.
+2. It asks for the Matrix password of `aiden`. Matrix checks the login on every request.
+
+The page has no JavaScript, stores nothing and logs no text. Deleting a text is done in Element.
+
+- Test after editing: `python3 -I -B /srv/hq/stacks/web-chat/test_web.py` and `test_dates.py`
+- Tasks live in `/srv/hq/private/web/tasks.db` (backed up nightly). Dates: `fri 5pm`, `tmrw`, `next tue`, `12/3`, `in 3 days`, `jan 15`. `[[CS314H]]` or `#cs314h` sets the course.
+- Take them down: `sudo tailscale serve --https=443 --set-path=/chat off` (and `/tasks`)
+- Sign out everywhere: Element's device list shows each browser as "hq website".

@@ -1,0 +1,14 @@
+[Unit]
+Description=Turn the case RGB lights off (fans, pump, GPU, motherboard)
+After=systemd-udev-settle.service multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hq-lights-off
+# no network: OpenRGB only talks to the USB and I2C devices in the case
+PrivateNetwork=yes
+NoNewPrivileges=yes
+TimeoutStartSec=5min
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,42 @@
+# Every project on hq. The `lab` command reads this file; edit it by hand or with `lab new`.
+#
+#   repo:     owner/name on GitHub
+#   code:     where the git clone lives on hq
+#   data:     where its big, not-in-git files live on hq (backed up, synced from the laptop)
+#   linked:   folders inside the clone that are really in `data` (lab setup makes the links,
+#             so the project's own scripts find their files where they always did)
+#   sync:     folders (from `linked`) that Syncthing keeps in step with the laptop:
+#               from-laptop  the laptop sends, hq keeps (recordings)
+#               both         either side can add (checkpoints, results)
+#             Either way, hq never deletes what the laptop deletes, and keeps a year of old versions.
+#   jobs_on:  which machine runs its long jobs: hq or laptop
+#   services: test copies it runs on hq (Phase 5)
+
+projects:
+  cube-solver:
+    repo: amlelephant/Cube-Solver
+    code: /srv/projects/cube-solver
+    data: /srv/data/cube-solver
+    linked:
+      - ble/training_data
+      - ble/move_detector/checkpoints
+      - ble/move_detector/results
+      - ble/move_detector/logs
+      - ble/move_detector/cache
+      - cv/detection/face_dataset
+      - cv/detection/cube_dataset
+      - cv/detection/merged_dataset
+      - cv/detection/merged_dataset_mblur
+      - cv/detection/runs
+    sync:
+      ble/training_data: from-laptop
+      ble/move_detector/checkpoints: both
+      ble/move_detector/results: both
+      ble/move_detector/logs: both
+      cv/detection/face_dataset: both
+      cv/detection/cube_dataset: both
+      cv/detection/merged_dataset: both
+      cv/detection/merged_dataset_mblur: both
+      cv/detection/runs: both
+    jobs_on: hq
+    services: []

@@ -1,0 +1,8 @@
+[Unit]
+Description=Start or stop the Satisfactory server, as asked from the hq home page
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-satisfactory-switch
+TimeoutStartSec=5min

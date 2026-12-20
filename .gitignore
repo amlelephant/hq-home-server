@@ -1,0 +1,21 @@
+# root-only data; never commit, never mount into worker containers
+/private/
+# secrets
+.env
+.env.*
+*.env
+!.env.example
+inbox/
+data/
+shared/
+__pycache__/
+# the assistant's own words stay on hq (face/own.py loads the .example twin when they're missing)
+/face/persona.md
+/face/persona-short.md
+/face/portrait-seed.md
+/face/wheelhouse.txt
+# persona tuning experiments
+/setup/bakeoff/
+# this machine's own names
+/lab/local.yaml
+/face/identity.json

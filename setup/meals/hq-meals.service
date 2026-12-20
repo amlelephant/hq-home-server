@@ -1,0 +1,15 @@
+[Unit]
+Description=Estimate a meal texted to the assistant (Claude, no tools, food words only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=amlelephant
+Group=amlelephant
+Environment=HOME=/home/amlelephant
+ExecStart=/usr/local/bin/hq-meals
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+Nice=5

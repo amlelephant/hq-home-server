@@ -1,0 +1,674 @@
+"""End-to-end test of the web chat with a fake Matrix. Made-up texts only.
+
+  python3 -I -B test_web.py
+"""
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+
+HERE = Path(__file__).resolve().parent
+NAME = "hq.example.ts.net"  # made up
+AIDEN, BOT, OTHER = (f"@{n}:{NAME}" for n in ("aiden", "testbot", "other"))
+ROOM, OLD = f"!talk:{NAME}", f"!old:{NAME}"
+GOOD, ORIGIN = "a/b+c=tok.en", f"https://{NAME}"
+EVIL = '<script>alert(1)</script></main><p id="typing">&\'"'
+tokens = {GOOD: AIDEN, "otherstoken": OTHER}
+events, sync, sent, failed, bodies = [], [], {}, [], []
+reacts, redactions = [], []
+state = {"down": False, "logins": []}
+passed = 0
+
+
+def check(what, ok):
+    global passed
+    if not ok:
+        failed.append(what)
+        print("FAIL", what)
+    else:
+        passed += 1
+
+
+def text(number, who, body, **more):
+    return {"type": "m.room.message", "event_id": number, "sender": who, "origin_server_ts": 100,
+            "content": {"msgtype": "m.text", "body": body, **more}}
+
+
+class Fake(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def give(self, value, status=200):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def route(self):
+        url = urlsplit(self.path)
+        size = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(size)) if size else {}
+        path = unquote(url.path).removeprefix("/_matrix/client/v3/")
+        if state["down"]:
+            return self.give({}, 500)
+        if path == "login":
+            state["logins"].append(body)
+            if body["password"] != "made up password":
+                return self.give({}, 403)
+            tokens[GOOD] = AIDEN
+            return self.give({"access_token": GOOD, "user_id": AIDEN})
+        token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+        if token not in tokens:
+            return self.give({}, 401)
+        if path == "account/whoami":
+            return self.give({"user_id": tokens[token]})
+        if path == "logout":
+            del tokens[token]
+            return self.give({})
+        if path == "joined_rooms":
+            return self.give({"joined_rooms": [OLD, "!nojoi:x", ROOM]})
+        if path.endswith("/joined_members"):
+            return self.give({"joined": {AIDEN: {}} if "!nojoi" in path else {AIDEN: {}, BOT: {}}})
+        if path.endswith("/messages"):
+            if OLD in path:
+                return self.give({"chunk": [{**text("$old", BOT, "WRONG ROOM"), "origin_server_ts": 5}]})
+            return self.give({"chunk": events[::-1]})
+        if "/send/m.reaction/" in path:
+            reacts.append(body)
+            return self.give({"event_id": "$reacted"})
+        if "/redact/" in path:
+            redactions.append(path.split("/redact/")[1].rsplit("/", 1)[0])
+            return self.give({"event_id": "$redaction"})
+        if "/send/" in path:
+            sent.setdefault(path.rsplit("/", 1)[1], (path, body["body"]))
+            bodies.append(body)
+            return self.give({"event_id": "$new"})
+        if path == "sync":
+            query = parse_qs(url.query)
+            if "since" in query:
+                end = time.time() + int(query["timeout"][0]) / 1000
+                while not sync and time.time() < end:
+                    time.sleep(0.02)
+            info = sync.pop(0) if "since" in query and sync else None
+            return self.give({"next_batch": "n", "rooms": {"join": {ROOM: info}} if info else {}})
+        self.give({}, 404)
+
+    do_GET = do_POST = do_PUT = route
+
+
+class Local(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=10)
+        self.where = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(10)
+        self.sock.connect(self.where)
+
+
+class Tags(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.found, self.attrs, self.words = [], [], []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        self.found.append(tag)
+        self.attrs += attrs
+
+    def handle_data(self, data):
+        self.words.append(data)
+
+
+def ask(path, method="GET", form=None, token=None, origin=ORIGIN, stream=False, length=None, where=None):
+    conn, headers = Local(where or SOCK), {}
+    if token:
+        headers["Cookie"] = f"other=1; __Host-hq={token}"
+    if method == "POST":
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        if origin:
+            headers["Origin"] = origin
+    if length:
+        headers["Content-Length"] = length
+    conn.request(method, path, urlencode(form) if form else None, headers)
+    reply = conn.getresponse()
+    if stream:
+        return conn, reply
+    data = reply.read().decode()
+    conn.close()
+    return reply.status, reply.headers, data
+
+
+def until(reply, word, seconds=8):
+    got, end = b"", time.time() + seconds
+    while word.encode() not in got and time.time() < end:
+        more = reply.read1(65536)
+        if not more:
+            break
+        got += more
+    return got.decode()
+
+
+def run(prefix):
+    """prefix: what the proxy leaves on the path."""
+    events[:] = [text("$1", AIDEN, "made up hello"), text("$2", BOT, EVIL), text("$3", BOT, "to be deleted"),
+                 text("$4", AIDEN, "tpyo"),
+                 text("$5", AIDEN, "* typo", **{"m.relates_to": {"rel_type": "m.replace", "event_id": "$4"},
+                                                "m.new_content": {"body": "typo fixed"}}),
+                 text("$6", BOT, "* forged", **{"m.relates_to": {"rel_type": "m.replace", "event_id": "$1"},
+                                                "m.new_content": {"body": "forged edit"}}),
+                 text("$7", OTHER, "stranger text"),
+                 {"type": "m.reaction", "event_id": "$r1", "sender": AIDEN, "origin_server_ts": 100,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$2", "key": "👍"}}},
+                 {"type": "m.reaction", "event_id": "$r2", "sender": OTHER, "origin_server_ts": 100,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$3", "key": "👎"}}},
+                 {"type": "m.room.redaction", "event_id": "$8", "sender": BOT, "redacts": "$3",
+                  "origin_server_ts": 100, "content": {}}]
+    sync.clear()
+    sent.clear()
+    tokens[GOOD] = AIDEN
+    home = prefix or "/"
+
+    code, head, page = ask(home)
+    check("login page", code == 200 and 'action="/chat/login"' in page and "made up" not in page)
+    csp = head["Content-Security-Policy"]
+    check("only hq's own script file", "default-src 'none'" in csp and "script-src 'self';" in csp and "unsafe-inline' " not in csp.split("style-src")[0]
+          and "unsafe-eval" not in csp)
+    check("not cached", head["Cache-Control"] == "no-store")
+    code, head, js = ask(prefix + "/live.js")
+    check("live script served", code == 200 and head["Content-Type"].startswith("text/javascript") and "textContent" in js
+          and "innerHTML" not in js)
+    for path in ("/log", "/box", "/events"):
+        code, _, page = ask(prefix + path)
+        check(f"{path} needs a login", code == 401 and "made up" not in page)
+        check(f"{path} refuses a made-up token", ask(prefix + path, token="nope")[0] == 401)
+        check(f"{path} refuses another account", ask(prefix + path, token="otherstoken")[0] == 401)
+    check("home refuses a made-up token", 'action="/chat/login"' in ask(home, token="nope")[2])
+    check("home refuses another account", 'action="/chat/login"' in ask(home, token="otherstoken")[2])
+    check("unknown path", ask(prefix + "/../x", token=GOOD)[0] == 404)
+
+    right = {"password": "made up password"}
+    for bad in (None, "null", "http://hq", "http://hq.example.ts.net:3001", "https://evil.example"):
+        check(f"post refused from {bad}", ask(prefix + "/login", "POST", right, origin=bad)[0] == 403)
+        check(f"send refused from {bad}", ask(prefix + "/send", "POST", {"text": "x"}, GOOD, bad)[0] == 403)
+    check("huge post refused", ask(prefix + "/login", "POST", length="999999")[0] == 413)
+    code, head, _ = ask(prefix + "/login", "POST", {"password": "wrong"})
+    check("wrong password", code == 403 and not head["Set-Cookie"])
+    code, head, _ = ask(prefix + "/login", "POST", {**right, "username": "testbot"})
+    cookie = head["Set-Cookie"]
+    check("login", code == 303 and head["Location"] == "/chat" and cookie.startswith(f"__Host-hq={GOOD};"))
+    check("cookie locked down", all(p in cookie for p in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/;")))
+    check("not kept unless asked", "Max-Age" not in cookie)
+    check("only ever signs in aiden", state["logins"][-1]["identifier"]["user"] == AIDEN)
+    check("stay signed in", "Max-Age=2592000" in ask(prefix + "/login", "POST", {**right, "stay": "on"})[1]["Set-Cookie"])
+
+    page = ask(home, token=GOOD)[2]
+    check("chat page", 'src="/chat/log?since=' in page and 'src="/chat/box"' in page
+          and '<details class="menu">' in page and 'href="/chat/history"' in page and 'class="sub"' not in page)
+    check("live chat with a no-script fallback", '<script src="/chat/live.js" defer>' in page and "<noscript><iframe" in page
+          and 'id="live"' in page and "<script>" not in page)
+    since = int(re.search(r'/chat/log\?since=(\d+)', page)[1])
+    check("starts 15 minutes back", abs(since - (time.time() - 900) * 1000) < 5000)
+    check("tab icon, allowed by the policy", 'rel="icon" href="data:image/svg+xml' in page)
+    conn, reply = ask(prefix + f"/log?since={since}", token=GOOD, stream=True)
+    fresh = until(reply, "<main", 3) + until(reply, "zzz-never", 1)
+    check("a new visit starts clean", "made up hello" not in fresh and "typo" not in fresh and reply.status == 200)
+    conn.close()
+    conn, reply = ask(prefix + "/log?since=junk", token=GOOD, stream=True)
+    check("bad start shows everything", "made up hello" in until(reply, "made up hello"))
+    conn.close()
+    time.sleep(1)  # let those two streams notice they're closed before the live tests feed the fake sync
+    code, _, page = ask(prefix + "/history", token=GOOD)
+    tags = Tags(page)
+    check("history lists everything", code == 200 and "made up hello" in page and "typo fixed" in page and "tpyo" not in page)
+    check("history hides deleted", "to be deleted" not in page)
+    check("history escapes", "script" not in tags.found and EVIL in "".join(tags.words))
+    check("history has the header", "aria-current=page>Chat" in page and "<h2>" in page)
+    page = ask(prefix + "/history?q=HELLO", token=GOOD)[2]
+    check("search finds, any case", "made up hello" in page and "typo fixed" not in page and "1 found" in page)
+    check("search miss", "0 found" in ask(prefix + "/history?q=zebrafish", token=GOOD)[2])
+    check("odd from ignored", ask(prefix + "/history?from=%3Cx%3E", token=GOOD)[0] == 200)
+    check("history needs a login", 'action="/chat/login"' in ask(prefix + "/history")[2])
+
+    conn, reply = ask(prefix + "/events?since=0", token=GOOD, stream=True)
+    feed = until(reply, "typo fixed")
+    ops = [json.loads(line[6:]) for line in feed.splitlines() if line.startswith("data: ")]
+    shown = {o["show"]: o for o in ops if "show" in o}
+    hidden_ids = {o["hide"] for o in ops if "hide" in o}
+    check("live feed", reply.headers["Content-Type"].startswith("text/event-stream") and ops[0] == {"reset": True}
+          and "retry: 3000" in feed)
+    check("live feed: texts as plain text", any(o["text"] == EVIL for o in shown.values()))
+    check("live feed: deletes and edits", any(o["text"] == "to be deleted" and n in hidden_ids for n, o in shown.items())
+          and any(o["text"] == "typo fixed" and n not in hidden_ids for n, o in shown.items()))
+    check("live feed: only the two of you", "stranger text" not in feed and "forged edit" not in feed)
+    names = {o["event"]: n for n, o in shown.items() if "event" in o}
+    rates = [o for o in ops if "rate" in o]
+    check("live feed: her texts can be rated, his can't", "$2" in names and all(o["side"] == "bot" for o in shown.values() if "event" in o))
+    check("live feed: his rating shows, no one else's", rates == [{"rate": names["$2"], "value": "up"}])
+    conn.close()
+    time.sleep(1)
+
+    conn, reply = ask(prefix + "/log", token=GOOD, stream=True)
+    page = until(reply, "typo fixed")
+    tags = Tags(page)
+    check("history", "made up hello" in page and reply.status == 200)
+    check("texts can't become tags", "script" not in tags.found and tags.attrs.count(("id", "typing")) == 1)
+    check("shown exactly as typed", EVIL in "".join(tags.words))
+    check("no handlers", not any(name.startswith("on") for name, _ in tags.attrs))
+    check("newest room", "WRONG ROOM" not in page)
+    check("edit shown", "typo fixed" in page and "* typo" not in page)
+    check("can't edit the other's text", "forged edit" not in page)
+    check("only the two of you", "stranger text" not in page)
+    def hidden(body):
+        found = re.search(r'id="(\w+)" dir="auto">' + re.escape(body) + "<", page)
+        return found and f"#{found[1]}{{display:none}}" in page
+    check("deleted text hidden", hidden("to be deleted"))
+    check("old wording hidden", hidden("tpyo"))
+    check("fixed wording visible", not hidden("typo fixed"))
+    check("doesn't reload while open", 'http-equiv="refresh"' not in page)
+
+    sync.append({"ephemeral": {"events": [{"type": "m.typing", "content": {"user_ids": [BOT]}}]}})
+    check("typing shows", "#typing{display:block}" in until(reply, "display:block"))
+    sync.append({"timeline": {"events": [text("$9", BOT, "made up live reply"), text("$1", AIDEN, "made up hello")]},
+                 "ephemeral": {"events": [{"type": "m.typing", "content": {"user_ids": []}}]}})
+    live = until(reply, "display:none}</style>")
+    check("live reply", "made up live reply" in live)
+    check("no repeats", "made up hello" not in live)
+    sync.append({"timeline": {"events": [{"type": "m.room.redaction", "event_id": "$10", "sender": AIDEN,
+                                         "content": {"redacts": "$9"}}]}})
+    check("live delete", "display:none" in until(reply, "display:none"))
+    sync.append({"timeline": {"limited": True, "events": []}})
+    check("reloads after a gap", until(reply, "</html>").endswith("</html>"))
+    conn.close()
+
+    page = ask(prefix + "/box", token=GOOD)[2]
+    txn = re.search(r'name="txn" value="(\w+)"', page)[1]
+    form = {"txn": txn, "text": "made up question"}
+    code, head, _ = ask(prefix + "/send", "POST", form, GOOD)
+    check("send", code == 303 and head["Location"] == "/chat/box")
+    ask(prefix + "/send", "POST", form, GOOD)
+    check("double submit sends once", len(sent) == 1)
+    path, body = next(iter(sent.values()))
+    check("sent to the right room", ROOM in path and body == "made up question")
+    check("marked as from the web", bodies[-1].get("hq.via") == "web")
+    check("send needs a login", ask(prefix + "/send", "POST", form)[0] == 401)
+    check("no other account sends", ask(prefix + "/send", "POST", form, "otherstoken")[0] == 401)
+
+    reacts.clear(), redactions.clear()
+    code = ask(prefix + "/rate", "POST", {"event": "$2", "value": "down"}, GOOD)[0]
+    check("rate: the old rating is taken back, the new one sent", code == 204 and redactions == ["$r1"]
+          and reacts == [{"m.relates_to": {"rel_type": "m.annotation", "event_id": "$2", "key": "👎"}}])
+    reacts.clear(), redactions.clear()
+    code = ask(prefix + "/rate", "POST", {"event": "$3", "value": ""}, GOOD)[0]
+    check("rate: clearing sends nothing new, and leaves others' reactions", code == 204 and not reacts and not redactions)
+    check("rate: only her texts", ask(prefix + "/rate", "POST", {"event": "$1", "value": "up"}, GOOD)[0] == 404)
+    check("rate: odd values refused", ask(prefix + "/rate", "POST", {"event": "$2", "value": "love"}, GOOD)[0] == 400
+          and ask(prefix + "/rate", "POST", {"event": "<x>", "value": "up"}, GOOD)[0] == 400)
+    check("rate: needs a login", ask(prefix + "/rate", "POST", {"event": "$2", "value": "up"})[0] == 401
+          and ask(prefix + "/rate", "POST", {"event": "$2", "value": "up"}, "otherstoken")[0] == 401)
+    check("rate: only from this page", ask(prefix + "/rate", "POST", {"event": "$2", "value": "up"}, GOOD, "https://evil.example")[0] == 403)
+    check("rate: nothing sent when refused", not reacts)
+
+    state["down"] = True
+    code, _, page = ask(prefix + "/send", "POST", {"txn": "0" * 32, "text": 'keep "this"'}, GOOD)
+    check("failed send keeps the text", code == 503 and "keep &quot;this&quot;" in page)
+    code, _, page = ask(prefix + "/log", token=GOOD)
+    check("retries when Matrix is down", code == 503 and "refresh" in page)
+    state["down"] = False
+
+    code, head, _ = ask(prefix + "/logout", "POST", token=GOOD)
+    check("sign out", code == 303 and "Max-Age=0" in head["Set-Cookie"] and GOOD not in tokens)
+    check("old cookie is dead", ask(prefix + "/log", token=GOOD)[0] == 401)
+
+
+def run_tasks():
+    tokens[GOOD] = AIDEN
+    t = lambda path, *a, **k: ask(path, *a, where=TASKS, **k)
+    code, head, page = t("/")
+    check("tasks ask for a login", code == 200 and 'action="/tasks/login"' in page and "Poster" not in page)
+    check("tasks refuse a made-up token", 'action="/tasks/login"' in t("/", token="nope")[2])
+    check("tasks refuse another account", 'action="/tasks/login"' in t("/", token="otherstoken")[2])
+    for path in ("/add", "/toggle", "/remove"):
+        check(f"{path} needs a login", t(path, "POST", {"text": "x", "id": "1"})[0] == 401)
+        check(f"{path} refused from another site", t(path, "POST", {"text": "x", "id": "1"}, GOOD, "https://evil.example")[0] == 403)
+    code, head, _ = t("/login", "POST", {"password": "made up password"})
+    check("tasks sign-in", code == 303 and head["Location"] == "/tasks" and "Path=/;" in head["Set-Cookie"])
+    page = t("/", token=GOOD)[2]
+    check("imported open tasks", all(w in page for w in ("Read ch 19.8", "Poster presentation", "Multivar + Gov Test out")))
+    check("imported due date", "Mon Dec 1" in page or "Tue Dec 1" in page or "Dec 1" in page)
+    check("old done tasks not listed", "Fold laundry" not in page)
+    check("course shown apart", '<span class="course">CS314H</span>' in page)
+    code, head, _ = t("/add", "POST", {"text": EVIL + " fri 5pm"}, GOOD)
+    check("add", code == 303 and head["Location"].startswith("/tasks?added="))
+    page = t(head["Location"].removeprefix("/tasks") or "/", token=GOOD)[2]
+    tags = Tags(page)
+    check("task text can't become tags", "script" not in tags.found and EVIL.split(" fri")[0] in "".join(tags.words))
+    check("says what it understood", "Added" in page and "5 PM" in page)
+    number = re.search(r'name="id" value="(\d+)"><button class="box" aria-label="Done: ' + re.escape(EVIL.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#x27;")), page)
+    check("row has its own id", bool(number))
+    if number:
+        t("/toggle", "POST", {"id": number[1]}, GOOD)
+        page = t("/", token=GOOD)[2]
+        check("done moves it down", "Done this week" in page and f'class=done><form method="post" action="/tasks/toggle"><input type="hidden" name="id" value="{number[1]}"' in page)
+        t("/toggle", "POST", {"id": number[1]}, GOOD)
+        t("/remove", "POST", {"id": number[1]}, GOOD)
+        check("remove", number[1] not in re.findall(r'name="id" value="(\d+)"', t("/", token=GOOD)[2]))
+    number = re.search(r'href="/tasks/(\d+)">.{0,80}Poster presentation', t("/", token=GOOD)[2])[1]
+    code, _, page = t(f"/{number}", token=GOOD)
+    check("task page", code == 200 and 'name="notes"' in page and "Dec 1, 2026" in page and 'value="UGS303"' in page)
+    check("task page needs a login", 'action="/tasks/login"' in t(f"/{number}")[2] and "Poster" not in t(f"/{number}")[2])
+    check("missing task", t("/99999", token=GOOD)[0] == 404)
+    edit = {"id": number, "title": "Poster presentation", "due": "12/3 9pm", "course": "ugs 303", "notes": EVIL + "\nbring tape"}
+    check("save refused from another site", t("/save", "POST", edit, GOOD, "https://evil.example")[0] == 403)
+    check("save needs a login", t("/save", "POST", edit)[0] == 401)
+    code, head, _ = t("/save", "POST", edit, GOOD)
+    check("save", code == 303 and head["Location"] == f"/tasks/{number}")
+    page = t(f"/{number}", token=GOOD)[2]
+    tags = Tags(page)
+    check("new date kept", "Dec 3, 2026 9pm" in page and 'value="UGS303"' in page)
+    check("notes kept and harmless", "script" not in tags.found and EVIL in "".join(tags.words) and "bring tape" in page)
+    lst = t("/", token=GOOD)[2]
+    check("list shows the change", "· notes" in lst and "Thu Dec 3, 9 PM" in lst)
+    code, _, page = t("/save", "POST", {**edit, "due": "whenever", "notes": "typed but not saved"}, GOOD)
+    check("bad date says so, keeps what was typed", code == 400 and "read that date" in page and "typed but not saved" in page)
+    check("and changes nothing", "bring tape" in t(f"/{number}", token=GOOD)[2])
+    t("/save", "POST", {**edit, "due": ""}, GOOD)
+    check("blank due clears it", "No date" in t(f"/{number}", token=GOOD)[2] and "Someday" in t("/", token=GOOD)[2])
+    code, head, _ = t("/toggle", "POST", {"id": number, "back": "1"}, GOOD)
+    check("done from the task page stays there", head["Location"] == f"/tasks/{number}" and "Not done" in t(f"/{number}", token=GOOD)[2])
+    t("/toggle", "POST", {"id": number, "back": "1"}, GOOD)
+    export = json.loads(Path(EXPORT).read_text())
+    check("export has open tasks", any(o["title"] == "Read ch 19.8" for o in export["open"]))
+    check("export follows edits", any(o["title"] == "Poster presentation" and o["due"] is None for o in export["open"]))
+    code, _, page = t("/admin", token=GOOD)
+    tags = Tags(page)
+    check("admin page lists reports, folded", code == 200 and page.count("<details>") == 2 and "<details open" not in page)
+    check("newest first", page.index("Sun Nov 22, 7:30 AM") < page.index("Sat Nov 21, 7:30 AM"))
+    check("report markdown shown as headings and lists", "<h3>Proposed calendar changes</h3>" in page and "<ol><li>create" in page)
+    check("report text can't become tags", "script" not in tags.found and not any(n.startswith("on") for n, _ in tags.attrs))
+    check("no apply button", "/tasks/admin/apply" not in page and "Apply" not in page)
+    check("same header everywhere", all('aria-current=page>' + n in p and "<nav>" in p for n, p in (
+        ("Admin", page), ("Tasks", t("/", token=GOOD)[2]), ("Chat", ask("/", token=GOOD)[2]))))
+    check("admin page needs a login", "Proposed" not in t("/admin")[2])
+    req = os.path.join(os.path.dirname(EXPORT), "..", "requests")
+    check("run now refused from another site", t("/admin/run", "POST", {}, GOOD, "https://evil.example")[0] == 403)
+    check("run now needs a login", t("/admin/run", "POST", {})[0] == 401)
+    check("apply is gone", t("/admin/apply", "POST", {"r": "2026-11-22-0730"}, GOOD)[0] == 404 and not os.listdir(req))
+    check("run now asks", t("/admin/run", "POST", {}, GOOD)[0] == 303 and os.path.exists(os.path.join(req, "run"))
+          and os.stat(os.path.join(req, "run")).st_mode & 0o777 == 0o640)
+    check("then shows it's running", "Running now" in t("/admin", token=GOOD)[2] and "Run now</button>" not in t("/admin", token=GOOD)[2])
+    check("pressing twice asks once", t("/admin/run", "POST", {}, GOOD)[0] == 303 and os.listdir(req) == ["run"])
+    os.remove(os.path.join(req, "run"))
+    Path(os.path.dirname(EXPORT), "..", "reports", "2026-11-22-0730.applied.md").write_text("Applied Sun\n\n1. done " + EVIL)
+    page = t("/admin", token=GOOD)[2]
+    check("shows the changes made", "changes made" in page and "<h3>Changes made</h3>" in page and "script" not in Tags(page).found)
+    check("bad id ignored", t("/toggle", "POST", {"id": "1 or 1=1"}, GOOD)[0] == 303)
+    check("chat cookie works on tasks too", t("/", token=GOOD)[0] == 200 and "Sign out" in t("/", token=GOOD)[2])
+    code, head, _ = t("/logout", "POST", token=GOOD)
+    check("tasks sign out", code == 303 and head["Location"] == "/tasks" and GOOD not in tokens)
+
+
+def run_fitness():
+    tokens[GOOD] = AIDEN
+    f = lambda path, *a, **k: ask(path, *a, where=FIT, **k)
+    check("fitness socket is private", os.stat(FIT).st_mode & 0o777 == 0o600)
+    for path in ("/", "/dashboard", "/log", "/fitness/log"):
+        code, _, page = f(path)
+        check(f"fitness {path} asks for a login", code == 200 and 'action="/fitness/login"' in page and "Weight" not in page)
+    check("fitness refuses another account", 'action="/fitness/login"' in f("/", token="otherstoken")[2])
+    check("fitness unknown page", f("/nope", token=GOOD)[0] == 404)
+    check("weight needs a login", f("/weight", "POST", {"weight": "150"})[0] == 401)
+    check("weight refused from another site", f("/weight", "POST", {"weight": "150"}, GOOD, "https://evil.example")[0] == 403)
+    for path in ("/", "/dashboard", "/history", "/log"):
+        code, _, page = f(path, token=GOOD)
+        check(f"fitness {path} opens", code == 200 and "aria-current=page>Fitness" in page)
+    code, head, _ = f("/weight", "POST", {"weight": "150.4"}, GOOD)
+    check("weight saved", code == 303 and head["Location"].startswith("/fitness/log?saved=weight"))
+    check("saved line", "Weight saved." in f("/log?saved=weight", token=GOOD)[2])
+    check("weight shows on the home page", "150.4 lb" in f("/", token=GOOD)[2])
+    code, _, page = f("/weight", "POST", {"weight": "heavy"}, GOOD)
+    check("bad weight explained", code == 400 and "should be a number" in page)
+    code, _, page = f("/meal", "POST", {"what": "made up wrap", "kcal": "500", "protein": "30"}, GOOD)
+    check("meal saved", code == 303 and "made up wrap" in f("/today", token=GOOD)[2])
+    home = f("/", token=GOOD)[2]
+    check("fitness opens on the dashboard, the rest in the menu", "Lift days this week" in home
+          and all(f'href="/fitness/{p}"' in home for p in ("today", "log", "history")) and 'class="sub"' not in home)
+    meal = re.search(r'name="kind" value="meal"><input type="hidden" name="id" value="(\d+)"', f("/log", token=GOOD)[2])
+    check("meal removed", meal and f("/remove", "POST", {"kind": "meal", "id": meal[1]}, GOOD)[0] == 303
+          and "made up wrap" not in f("/", token=GOOD)[2])
+    check("remove ignores junk", f("/remove", "POST", {"kind": "days", "id": "1"}, GOOD)[0] == 303)
+    check("fitness unknown form", f("/drop", "POST", {}, GOOD)[0] == 404)
+    code, head, _ = f("/logout", "POST", token=GOOD)
+    check("fitness sign out", code == 303 and head["Location"] == "/fitness")
+
+
+memory_posts = []
+MEMORY = {"profile": {"built": 1795300000, "sections": [{"name": "People", "lines": [{"text": "Made up sister " + EVIL, "notes": [1]}]}]},
+          "notes": [{"id": 1, "kind": "fact", "body": "Made up fact " + EVIL, "due": None, "at": 1, "by_hand": False},
+                    {"id": 2, "kind": "open", "body": "Made up concert", "due": "2026-12-05", "at": 2, "by_hand": True}],
+          "diary": [{"date": "2026-11-20", "body": "Made up day " + EVIL}]}
+
+
+class FakeMemory(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def address_string(self):
+        return "unix"
+
+    def reply(self, value, status=200):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.reply(MEMORY)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        memory_posts.append((self.path, body))
+        self.reply({"error": "empty"} if body.get("body") == "refuse me" else {"ok": True}, 400 if body.get("body") == "refuse me" else 200)
+
+
+def run_memory():
+    tokens[GOOD] = AIDEN
+    import socketserver
+    code, _, page = ask("/memory")
+    check("memory page needs a login", 'action="/chat/login"' in page and "Made up" not in page)
+    code, _, page = ask("/memory", token=GOOD)
+    check("memory down says so", code == 503 and "can't be reached" in page)
+
+    class Unix(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+    server = Unix(MEMSOCK, FakeMemory)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    code, _, page = ask("/memory", token=GOOD)
+    tags = Tags(page)
+    check("memory page shows all three", code == 200 and "Made up sister" in page and "Made up fact" in page
+          and "Made up day" in page and "Coming up" in page and 'value="2026-12-05"' in page)
+    check("memory page escapes", "script" not in tags.found and not any(n.startswith("on") for n, _ in tags.attrs))
+    check("memory page has the links", 'href="/chat/memory" aria-current=page>Memory' in page and 'href="/chat"' in page)
+    for action, form, want in (("note-add", {"body": "made up new", "kind": "open", "due": "2026-12-01"},
+                                ("/note/add", {"body": "made up new", "kind": "open", "due": "2026-12-01"})),
+                               ("note-edit", {"id": "1", "body": "made up edit", "due": ""}, ("/note/edit", {"id": 1, "body": "made up edit", "due": ""})),
+                               ("note-forget", {"id": "2"}, ("/note/forget", {"id": 2})),
+                               ("profile-forget", {"section": "People", "line": "0"}, ("/profile/forget", {"section": "People", "line": 0})),
+                               ("diary-edit", {"date": "2026-11-20", "body": "made up"}, ("/diary/edit", {"date": "2026-11-20", "body": "made up"})),
+                               ("diary-forget", {"date": "2026-11-20"}, ("/diary/forget", {"date": "2026-11-20"}))):
+        code, head, _ = ask(f"/memory/{action}", "POST", form, GOOD)
+        check(f"{action} goes to the assistant", code == 303 and head["Location"] == "/chat/memory" and memory_posts[-1] == want)
+    before = len(memory_posts)
+    check("memory forms refused from another site", ask("/memory/note-forget", "POST", {"id": "1"}, GOOD, "https://evil.example")[0] == 403)
+    check("memory forms need a login", ask("/memory/note-forget", "POST", {"id": "1"})[0] == 401)
+    check("odd values never reach her", ask("/memory/note-forget", "POST", {"id": "x"}, GOOD)[0] == 400 and len(memory_posts) == before)
+    code, _, page = ask("/memory/note-add", "POST", {"body": "refuse me"}, GOOD)
+    check("her refusal is shown", code == 400 and "Nothing changed" in page)
+    check("unknown memory action", ask("/memory/drop", "POST", {}, GOOD)[0] == 404)
+    server.shutdown()
+    server.server_close()
+
+
+def run_self():
+    """The Self page, against the assistant's real journal code on a throwaway database."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "face"))
+    import selfhood
+    code, _, page = ask("/self")
+    check("self page needs a login", 'action="/chat/login"' in page)
+    check("self page down says so", ask("/self", token=GOOD)[0] == 503)
+    me = selfhood.Self(":memory:", None)
+    me.run("insert into journal(at, door, body) values(?,?,?)", 1795300000, "x", "made up first thought " + EVIL)
+    me.run("insert into journal(at, door, body) values(?,?,?)", 1795310000, "x", "made up second thought")
+    me.run("insert into portraits(at, body) values(?,?)", 1795320000, "made up newer me")
+    server = me.serve(SELFSOCK)
+    code, _, page = ask("/self", token=GOOD)
+    tags = Tags(page)
+    check("self page shows her portrait, the old one and her journal", code == 200 and "made up newer me" in page
+          and "Earlier (1)" in page and "still finding out" in page and "made up second thought" in page)
+    check("self page escapes", "script" not in tags.found and not any(n.startswith("on") for n, _ in tags.attrs))
+    check("self page is in the menu", 'href="/chat/self" aria-current=page>Self' in page and "Sign out" in page)
+    check("the old More page goes to the chat", ask("/more", token=GOOD)[1].get("Location") == "/chat")
+    first = me.run("select id from journal order by id")[0][0]
+    check("forget refused from another site", ask("/self/forget", "POST", {"id": str(first)}, GOOD, "https://evil.example")[0] == 403)
+    check("forget needs a login", ask("/self/forget", "POST", {"id": str(first)})[0] == 401)
+    check("odd ids refused", ask("/self/forget", "POST", {"id": "x"}, GOOD)[0] == 400)
+    code, head, _ = ask("/self/forget", "POST", {"id": str(first)}, GOOD)
+    check("forget an entry, and the portrait built on it", code == 303 and head["Location"] == "/chat/self"
+          and len(me.run("select 1 from journal")) == 1 and me.portrait() == selfhood.FIRST)
+    server.shutdown()
+    server.server_close()
+
+
+def run_links():
+    sys.path.insert(0, str(HERE))
+    import server as web
+    got = web.linked('see https://hq.example.ts.net/fitness/today. and <b>x</b>')
+    check("links are clickable", got == 'see <a href="https://hq.example.ts.net/fitness/today" target="_blank" '
+          'rel="noopener noreferrer">https://hq.example.ts.net/fitness/today</a>. and &lt;b&gt;x&lt;/b&gt;')
+    tags = Tags(web.linked('x https://a.test/"onmouseover="alert(1) javascript:alert(1) (https://b.test/p?q=1&r=2)'))
+    check("a link can't carry a handler, and only http(s) links", not any(n.startswith("on") for n, _ in tags.attrs)
+          and [v for n, v in tags.attrs if n == "href"] == ["https://a.test/", "https://b.test/p?q=1&r=2"])
+    js = (HERE / "live.js").read_text()
+    check("live.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "createTextNode" in js)
+
+
+run_links()
+
+
+def run_theme():
+    import server as web
+    from datetime import datetime
+    at = lambda h, m=0: datetime(2026, 11, 23, h, m, tzinfo=web.HOME_ZONE)
+    check("dark from 6pm to 8am, light between", [web.dark_now(at(h, m)) for h, m in
+          ((17, 59), (18, 0), (23, 30), (2, 0), (7, 59), (8, 0), (12, 0))] == [False, True, True, True, True, False, False])
+    night = web.page('<p>my note about #fff and color-scheme:light</p><svg><circle fill="#111" stroke="#fff"/></svg>',
+                     ".x{color:#777}", dark=True)
+    check("at night the palette is dark", "background:#151515" in night and "color-scheme:dark" in night
+          and ".x{color:#8a8a8a}" in night and 'fill="#e4e4e4" stroke="#151515"' in night)
+    check("what he wrote is never changed", "my note about #fff and color-scheme:light" in night)
+    day = web.page("<p>x</p>", dark=False)
+    check("by day it's as before", "background:#fff;color:#111;color-scheme:light" in day)
+    every = web.CSS + web.tasklist.CSS + web.fitness.CSS + web.LOG_CSS
+    missing = {c.lower() for c in web.COLOR.findall(every)} - set(web.DARK)
+    check("every color on the site has a dark one", not missing)
+
+
+run_theme()
+def run_quick():
+    """The iPhone Shortcut: a key in the header, text in, her answer out."""
+    def quick(body, key=GOOD, kind="application/x-www-form-urlencoded"):
+        conn = Local(SOCK)
+        headers = {"Content-Type": kind, **({"Authorization": f"Bearer {key}"} if key else {})}
+        conn.request("POST", "/quick", body.encode(), headers)
+        r = conn.getresponse()
+        return r.status, r.read().decode()
+    tokens[GOOD] = AIDEN
+    check("no key, no entry", quick("text=hi", key=None)[0] == 401)
+    check("a wrong key is told to make a new one", "make a new one" in quick("text=hi", key="nope")[1])
+    check("empty text", quick("text=")[0] == 400)
+    events.append({**text("$new", AIDEN, "made up weight 150"), "origin_server_ts": 900})
+    events.append({**text("$q1", BOT, "made up logged 150"), "origin_server_ts": 950})
+    status, said = quick("text=made+up+weight+150")
+    check("sent as his, and her answer comes back", status == 200 and said == "made up logged 150"
+          and any(b.get("hq.via") == "shortcut" and b.get("body") == "made up weight 150" for b in bodies))
+    del events[-2:]
+    status, said = quick(json.dumps({"text": "made up json"}), kind="application/json")
+    check("json works too, and no answer in time is just sent", status == 200 and said.startswith("sent"))
+    page = ask("/shortcut", token=GOOD)[2]
+    check("the shortcut page has the steps", "Get Contents of URL" in page and "/chat/quick" in page)
+    check("making a key needs the password", "Wrong password" in ask("/shortcut", "POST", {"password": "nope"}, token=GOOD)[2])
+
+
+fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+fake.daemon_threads = True
+threading.Thread(target=fake.serve_forever, daemon=True).start()
+with tempfile.TemporaryDirectory() as folder:
+    SOCK, TASKS = os.path.join(folder, "web.sock"), os.path.join(folder, "tasks.sock")
+    EXPORT = os.path.join(folder, "export", "tasks.json")
+    Path(folder, "import.md").write_text(Path("/srv/hq/inbox/task-queue.md").read_text())
+    env = {**os.environ, "HQ_NAME": NAME, "BOT_NAME": "Testbot", "BOT_USER": "testbot", "WEB_THEME": "light", "WEB_MATRIX": f"http://127.0.0.1:{fake.server_port}", "WEB_SOCKET": SOCK, "WEB_WAIT": "0.3",
+           "WEB_TASKS_SOCKET": TASKS, "WEB_TASKS_DB": os.path.join(folder, "tasks.db"),
+           "WEB_TASKS_EXPORT": os.path.join(folder, "export", "tasks.json"), "WEB_ADMIN_REPORTS": os.path.join(folder, "reports"),
+           "WEB_ADMIN_REQUESTS": os.path.join(folder, "requests"), "WEB_FITNESS_SOCKET": os.path.join(folder, "fitness.sock"),
+           "WEB_FITNESS_DB": os.path.join(folder, "fitness.db"), "WEB_TASKS_IN": os.path.join(folder, "tasks-in"), "WEB_BODY_IN": os.path.join(folder, "body-in"),
+           "WEB_PHOTO_POLL": "0.2", "WEB_WORKOUTS_OUT": os.path.join(folder, "workouts-out"),
+           "WEB_PROGRAM_EXPORT": os.path.join(folder, "export", "program.json"), "WEB_BOT_MEMORY": os.path.join(folder, "the assistant.sock"),
+           "WEB_BOT_SELF": os.path.join(folder, "self.sock"), "WEB_QUICK_WAIT": "4"}
+    MEMSOCK = env["WEB_BOT_MEMORY"]
+    SELFSOCK = env["WEB_BOT_SELF"]
+    os.mkdir(os.path.join(folder, "tasks-in"))
+    FIT = env["WEB_FITNESS_SOCKET"]
+    os.mkdir(os.path.join(folder, "requests"))
+    os.mkdir(os.path.join(folder, "export"))
+    os.mkdir(os.path.join(folder, "reports"))
+    Path(folder, "reports", "2026-11-22-0730.md").write_text("## Proposed calendar changes\n1. create " + EVIL)
+    Path(folder, "reports", "2026-11-21-0730.md").write_text("older report")
+
+    server = subprocess.Popen([sys.executable, "-I", "-B", str(HERE / "server.py")], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        for _ in range(100):
+            if os.path.exists(SOCK):
+                break
+            time.sleep(0.05)
+        time.sleep(0.1)
+        check("socket is private", os.stat(SOCK).st_mode & 0o777 == 0o600)
+        for prefix in ("", "/chat"):
+            run(prefix)
+        run_tasks()
+        run_fitness()
+        run_memory()
+        run_self()
+        run_quick()
+        Path(folder, "tasks-in", "0123456789abcdef.txt").write_text("made up chat task tmrw")
+        Path(folder, "tasks-in", "not a task.txt").write_text("ignored")
+        tokens[GOOD] = AIDEN
+        for _ in range(50):
+            if not Path(folder, "tasks-in", "0123456789abcdef.txt").exists():
+                break
+            time.sleep(0.1)
+        page = ask("/", token=GOOD, where=TASKS)[2]
+        check("task from the assistant added", "made up chat task" in page and not Path(folder, "tasks-in", "0123456789abcdef.txt").exists())
+        check("odd files left alone", Path(folder, "tasks-in", "not a task.txt").exists())
+        check("import file used up", not os.path.exists(os.path.join(folder, "import.md")))
+    finally:
+        server.terminate()
+        output = server.communicate(timeout=10)[0].decode()
+    check("logs hold no text", not any(w in output for w in ("made up", "typo", GOOD, "keep", "Poster", "script", "150")))
+    if output.strip():
+        print("server said:", output[:2000])
+print(f"{passed} passed, {len(failed)} failed")
+sys.exit(bool(failed))

@@ -1,0 +1,149 @@
+#!/usr/bin/python3 -I
+"""Reads workout logbook photos that the assistant hands over, with Claude, and writes back the sets it found.
+
+  /srv/hq/shared/workouts/in/<id>.<ext> + <id>.json   from the assistant (the .json means the photo is complete)
+  /srv/hq/shared/workouts/out/<id>.json               what it read: the fitness page imports it, the assistant reports it
+
+Runs as amlelephant (where the Claude login lives), started by hq-workout.path when a photo arrives. Claude Code
+runs in restricted mode in an empty folder holding only the photo, with the Read tool and nothing else.
+The journal gets counts, never what was read.
+"""
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+FOLDER = Path(os.environ.get("WORKOUT_FOLDER", "/srv/hq/shared/workouts"))
+PROGRAM = Path(os.environ.get("WORKOUT_PROGRAM", "/srv/hq/shared/fitness/program.json"))
+PROMPT = Path(os.environ.get("WORKOUT_PROMPT", "/srv/hq/setup/fitness/prompt-workout.md"))
+CLAUDE = os.environ.get("WORKOUT_CLAUDE", "/home/amlelephant/.local/bin/claude")
+HOME = ZoneInfo("America/Chicago")
+JOB = re.compile(r"[0-9a-f]{16}")
+KINDS = ("jpg", "png", "webp", "gif")
+NEVER = ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Glob", "Grep"]
+
+
+def program():
+    try:
+        rows = json.loads(PROGRAM.read_text())
+    except (OSError, ValueError):
+        return "(none on file)"
+    lines = [f"- {r['day']}: {r['exercise']}" + (f" (substitutes: {r['subs']})" if r.get("subs") else "")
+             for r in rows if isinstance(r, dict) and r.get("exercise")]
+    return "\n".join(lines[:80]) or "(none on file)"
+
+
+def parse(text):
+    """The JSON object in Claude's answer, even with a code fence around it."""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("no JSON")
+    return json.loads(text[start:end + 1])
+
+
+def clean(got, sent):
+    """Only well-formed sessions, exercises and sets get through."""
+    newest = sent + dt.timedelta(days=1)
+    sessions = []
+    for s in (got.get("sessions") or [])[:14]:
+        try:
+            date = dt.date.fromisoformat(str(s.get("date")))
+        except (ValueError, AttributeError):
+            continue
+        if not newest - dt.timedelta(days=400) <= date <= newest:
+            continue
+        exercises = []
+        for e in (s.get("exercises") or [])[:30]:
+            if not isinstance(e, dict):
+                continue
+            name = " ".join(str(e.get("name") or "").split())[:80]
+            sets = []
+            for x in (e.get("sets") or [])[:15]:
+                if not isinstance(x, dict):
+                    continue
+                weight, reps = x.get("weight", 0) or 0, x.get("reps")
+                if (isinstance(weight, (int, float)) and isinstance(reps, (int, float)) and 0 <= weight <= 2000
+                        and 1 <= reps <= 100 and not isinstance(weight, bool) and not isinstance(reps, bool)):
+                    sets.append({"weight": float(weight), "reps": int(reps)})
+            if name and sets:
+                exercises.append({"name": name, "sets": sets})
+        session = str(s.get("session") or "")
+        session = session if session in ("Push", "Pull", "Legs", "Run") else ""
+        if exercises or session:
+            sessions.append({"date": date.isoformat(), "session": session, "exercises": exercises})
+    unclear = [" ".join(str(u).split())[:120] for u in (got.get("unclear") or [])[:8] if str(u).strip()]
+    return sessions, unclear
+
+
+def read(photo, sent):
+    prompt = PROMPT.read_text().format(photo=photo.name, sent=f"{sent:%A %Y-%m-%d %-I:%M %p}", program=program())
+    run = subprocess.run(
+        [CLAUDE, "-p", prompt, "--model", "opus", "--restricted", "--no-session-persistence", "--output-format", "json",
+         "--allowedTools", "Read", "--disallowedTools", *NEVER],
+        cwd=photo.parent, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+    result = json.loads(run.stdout or "{}")
+    if result.get("is_error"):
+        raise ValueError("claude failed")
+    return clean(parse(str(result.get("result") or "")), sent.date())
+
+
+def save(job, data):
+    out = FOLDER / "out"
+    tmp = out / f".{job}.tmp"
+    tmp.write_text(json.dumps(data))
+    tmp.chmod(0o644)
+    tmp.replace(out / f"{job}.json")
+    for old in sorted(out.glob("*.json"), key=lambda p: p.stat().st_mtime)[:-200]:
+        old.unlink()
+
+
+def one(meta):
+    job = meta.stem
+    photos = [p for p in (meta.parent / f"{job}.{k}" for k in KINDS) if p.exists()]
+    try:
+        sent = dt.datetime.fromtimestamp(float(json.loads(meta.read_text())["sent"]), HOME)
+    except (OSError, ValueError, KeyError, TypeError):
+        sent = dt.datetime.now(HOME)
+    with tempfile.TemporaryDirectory(prefix="hq-workout-") as work:
+        if photos:
+            shutil.copyfile(photos[0], Path(work) / f"photo.{photos[0].suffix[1:]}")
+        for p in (*photos, meta):
+            p.unlink(missing_ok=True)  # taken: never read twice
+        started = time.monotonic()
+        try:
+            if not photos:
+                raise ValueError("no photo")
+            sessions, unclear = read(Path(work) / f"photo.{photos[0].suffix[1:]}", sent)
+            data = {"status": "ok", "sessions": sessions, "unclear": unclear}
+        except (ValueError, subprocess.TimeoutExpired, OSError) as error:
+            data = {"status": "failed"}
+            print("workout read failed:", type(error).__name__, flush=True)
+    save(job, data)
+    print(f"workout read: {data['status']}, {len(data.get('sessions', []))} days, "
+          f"{sum(len(s['exercises']) for s in data.get('sessions', []))} exercises, {time.monotonic() - started:.0f}s", flush=True)
+
+
+def main():
+    inbox = FOLDER / "in"
+    for _ in range(6):  # a photo may still be arriving; wait a little for its .json
+        for meta in sorted(inbox.glob("*.json")):
+            if JOB.fullmatch(meta.stem):
+                one(meta)
+        # leftovers that will never be complete would keep waking this up
+        for stray in inbox.iterdir():
+            if time.time() - stray.stat().st_mtime > 600 or not (JOB.fullmatch(stray.stem) or stray.suffix == ".part"):
+                stray.unlink(missing_ok=True)
+        if not any(inbox.iterdir()):
+            return
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

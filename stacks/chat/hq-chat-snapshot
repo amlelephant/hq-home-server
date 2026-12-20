@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs before the nightly backup. Asks Matrix for a consistent copy of its database,
+# since live RocksDB files can't just be copied.
+#
+# Signal the process directly, never through `docker kill`: Docker counts any signal sent
+# that way as a manual stop, and then won't restart Matrix after a crash or a reboot.
+pid=$(/usr/bin/docker inspect -f '{{.State.Pid}}' chat-matrix-1 2>/dev/null) || exit 0
+case "$pid" in ''|*[!0-9]*|0|1) exit 0 ;; esac
+kill -USR2 "$pid" || exit 0
+sleep 20

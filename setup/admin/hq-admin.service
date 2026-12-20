@@ -1,0 +1,20 @@
+[Unit]
+Description=Admin pass: morning report, then makes its calendar changes
+Wants=network-online.target hq-canvas.service
+After=network-online.target hq-canvas.service
+# a run that fails (like the Google connectors not coming up after a boot) tries again, up to 3 more times
+StartLimitIntervalSec=4h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+User=amlelephant
+Group=amlelephant
+Environment=HOME=/home/amlelephant
+ExecStart=/usr/local/bin/hq-admin
+TimeoutStartSec=30min
+Restart=on-failure
+RestartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+Nice=5

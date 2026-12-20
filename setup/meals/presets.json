@@ -1,0 +1,8 @@
+[
+  {"name": "Full shake", "says": ["full shake", "big shake", "shake with oats", "protein shake", "my shake", "a shake"],
+   "what": "16 oz whole milk, 1 scoop whey, 1/2 cup dry oats, 2 tbsp peanut butter",
+   "kcal": 760, "protein": 52, "carbs": 61, "fat": 37},
+  {"name": "Basic shake", "says": ["basic shake", "small shake", "milk and whey", "milk + whey", "plain shake"],
+   "what": "16 oz whole milk, 1 scoop whey",
+   "kcal": 420, "protein": 40, "carbs": 27, "fat": 17}
+]

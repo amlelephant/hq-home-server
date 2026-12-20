@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for Run now and Apply presses on the admin page
+
+[Path]
+DirectoryNotEmpty=/srv/hq/shared/requests
+MakeDirectory=no
+
+[Install]
+WantedBy=paths.target

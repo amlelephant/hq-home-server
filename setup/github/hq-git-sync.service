@@ -1,0 +1,10 @@
+[Unit]
+Description=hq <-> GitHub: bring merged code here, push hq's own commits
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=amlelephant
+ExecStart=/usr/local/sbin/hq-github sync
+TimeoutStartSec=10min

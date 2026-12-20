@@ -1,0 +1,94 @@
+# One row per service. siteMonitor is what hq checks, href is where the link goes.
+- Services:
+    - Tasks:
+        href: https://{{HOMEPAGE_VAR_HQ_NAME}}/tasks
+    - Admin:
+        href: https://{{HOMEPAGE_VAR_HQ_NAME}}/tasks/admin
+    - Fitness:
+        href: https://{{HOMEPAGE_VAR_HQ_NAME}}/fitness
+    - Chat:
+        href: https://{{HOMEPAGE_VAR_HQ_NAME}}/chat
+    - Satisfactory:
+        description: "{{HOMEPAGE_VAR_HQ_IP}}, port 7777"
+    - Uptime Kuma:
+        href: http://hq:3001
+        siteMonitor: http://uptime-kuma:3001
+
+- System:
+    - System:
+        widget:
+          type: customapi
+          url: http://status:8080/
+          refreshInterval: 30000
+          display: list
+          mappings:
+            - label: Chat
+              field: chat.text
+              additionalField:
+                field: chat.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Problem"
+            - label: Backup
+              field: backup.text
+              additionalField:
+                field: backup.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: "OK"
+                  - value: -1
+                    to: "Failed or late"
+            - label: System disk
+              field: ssd.text
+              additionalField:
+                field: ssd.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Nearly full"
+            - label: Media disk
+              field: media.text
+              additionalField:
+                field: media.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Problem"
+            - label: Memory
+              field: memory.text
+              additionalField:
+                field: memory.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Low"
+            - label: CPU
+              field: cpu.text
+              additionalField:
+                field: cpu.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Hot"
+            - label: GPU
+              field: gpu.text
+              additionalField:
+                field: gpu.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Hot"

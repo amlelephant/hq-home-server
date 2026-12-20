@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -I
+"""Fetches the Canvas calendar feed and saves upcoming due dates for the admin pass.
+
+Runs as root, because the feed link is a secret (anyone with it can read the assignments).
+The link stays in /etc/hq-ut/canvas-feed. Only titles, courses, due times and links are saved,
+to /srv/hq/shared/canvas.json, which the admin pass reads.
+"""
+import datetime as dt
+import json
+import os
+import re
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+FEED = Path(os.environ.get("CANVAS_FEED_FILE", "/etc/hq-ut/canvas-feed"))
+OUT = Path(os.environ.get("CANVAS_OUT", "/srv/hq/shared/canvas.json"))
+HOME = ZoneInfo("America/Chicago")
+MAX = 5 * 2**20
+
+
+def unfold(text):
+    return re.sub(r"\r?\n[ \t]", "", text).splitlines()
+
+
+def unescape(value):
+    return re.sub(r"\\([,;\\nN])", lambda m: "\n" if m[1] in "nN" else m[1], value)
+
+
+def when(name, value):
+    """(local datetime, all_day)"""
+    params = dict(p.split("=", 1) for p in name.split(";")[1:] if "=" in p)
+    if params.get("VALUE") == "DATE" or re.fullmatch(r"\d{8}", value):
+        return dt.datetime.strptime(value[:8], "%Y%m%d").replace(tzinfo=HOME), True
+    if value.endswith("Z"):
+        return dt.datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc).astimezone(HOME), False
+    zone = ZoneInfo(params["TZID"]) if "TZID" in params else HOME
+    return dt.datetime.strptime(value[:15], "%Y%m%dT%H%M%S").replace(tzinfo=zone).astimezone(HOME), False
+
+
+def parse(text, now):
+    items, event = [], None
+    for line in unfold(text):
+        if line == "BEGIN:VEVENT":
+            event = {}
+        elif line == "END:VEVENT" and event is not None:
+            if "start" in event and event.get("title"):
+                items.append(event)
+            event = None
+        elif event is not None and ":" in line:
+            name, value = line.split(":", 1)
+            key = name.split(";")[0].upper()
+            if key == "SUMMARY":
+                event["title"] = unescape(value).strip()
+            elif key == "DTSTART":
+                try:
+                    event["start"], event["all_day"] = when(name, value.strip())
+                except (ValueError, KeyError):
+                    pass
+            elif key == "URL":
+                event["url"] = value.strip()
+    out = []
+    for e in items:
+        if not (now - dt.timedelta(days=7) <= e["start"] <= now + dt.timedelta(days=60)):
+            continue
+        m = re.search(r"\s*\[([^\]]+)\]\s*$", e["title"])
+        title, course = (e["title"][:m.start()], m[1]) if m else (e["title"], "")
+        out.append({"title": title.strip()[:300], "course": course.strip()[:80],
+                    "due": e["start"].isoformat(), "all_day": e["all_day"],
+                    "url": e.get("url", "") if e.get("url", "").startswith("https://") else ""})
+    return sorted(out, key=lambda x: x["due"])
+
+
+def main():
+    link = FEED.read_text().strip()
+    parts = urllib.parse.urlsplit(link)
+    if parts.scheme != "https" or not parts.hostname or not (
+            parts.hostname.endswith(".instructure.com") or parts.hostname.endswith(".utexas.edu")):
+        sys.exit("the saved link doesn't look like a Canvas feed")
+    request = urllib.request.Request(link, headers={"User-Agent": "calendar-reader"})
+    with urllib.request.urlopen(request, timeout=30) as r:
+        text = r.read(MAX + 1)
+    if len(text) > MAX:
+        sys.exit("feed too large")
+    items = parse(text.decode("utf-8", "replace"), dt.datetime.now(HOME))
+    tmp = OUT.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"fetched": dt.datetime.now(HOME).isoformat(), "items": items}, indent=1))
+    tmp.chmod(0o644)
+    tmp.replace(OUT)
+    print(f"canvas ok: {len(items)} items")  # counts only
+
+
+if __name__ == "__main__":
+    main()

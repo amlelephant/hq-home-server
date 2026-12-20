@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Root, started by hq-satisfactory-switch.path when the home page's button drops a request.
+# Reads exactly one word, "on" or "off", and starts or stops the game server. Anything else is thrown away.
+# Two drop folders: the home page's button, and the assistant (when he texts her to turn it on or off).
+set -euo pipefail
+
+APP=/opt/hq/satisfactory/compose.yaml
+# root only writes outside the folder the button can write to, so nothing planted there can redirect it
+DOING=/var/lib/hq-status/satisfactory-doing
+
+word=""
+for DIR in /srv/hq/shared/satisfactory /srv/hq/shared/satisfactory-chat; do
+  [ -d "$DIR" ] || continue
+  find "$DIR" -maxdepth 1 -name '.want.part' -mmin +1 -delete  # a write that never finished
+  WANT="$DIR/want"
+  [ -e "$WANT" ] || continue
+  if [ -L "$WANT" ] || [ ! -f "$WANT" ]; then rm -f -- "$WANT"; continue; fi
+  got=$(head -c 8 -- "$WANT" | tr -dc 'a-z')
+  rm -f -- "$WANT"
+  case "$got" in on|off) word=$got ;; esac   # the newest press wins
+done
+case "$word" in on|off) ;; *) exit 0 ;; esac
+
+printf '%s' "$word" > "$DOING"   # the button shows Starting… or Stopping… until this is gone
+trap 'rm -f -- "$DOING"; systemctl start hq-status.service || true' EXIT
+case "$word" in
+  on)  docker compose -f "$APP" up -d ;;
+  off) docker compose -f "$APP" stop ;;   # stop_grace_period gives it time to save
+esac
+systemctl start hq-status.service || true  # the new state before "doing" goes, so the button never flickers back
+echo "satisfactory: $word"
