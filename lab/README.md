@@ -165,6 +165,5 @@ Undo: `gh auth logout`.
 
 ## Phases
 
-0. Look first: done. 1. Registry and `lab`: done. 2. Sync from the laptop and backups: done. 3. `lab run`: done. 4. Issues: this.
-5. Test hosting.
-6. The /lab page.
+0. Look first, 1. registry and `lab`, 2. sync and backups, 3. `lab run`, 4. issues: all done.
+Test hosting and a /lab page were dropped: the lab is for backup and training.
