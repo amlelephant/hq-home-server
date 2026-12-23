@@ -22,6 +22,8 @@ done
 
 echo "== places (each is a folder in the drive)"
 install -d -m 700 /etc/hq-drive /var/lib/hq-drive /var/lib/hq-drive/samba
+# Samba keeps its login database in private/ and won't make that folder itself (the image's copy is hidden by this mount)
+install -d -m 700 /var/lib/hq-drive/samba/private
 if [ ! -e /etc/hq-drive/places.conf ]; then
   install -m 600 "$SRC/places.example.conf" /etc/hq-drive/places.conf
   install -d -m 775 -o 1000 -g 1000 /srv/media/drive   # the first place: hq's hard drive
@@ -38,10 +40,12 @@ install -m 644 "$SRC/Dockerfile" "$SRC/compose.yaml" "$SRC/smb.conf" "$APP/"
 hq_env "$APP"
 "${COMPOSE[@]}" build -q
 "${COMPOSE[@]}" up -d
-sleep 2
-[ "$(docker inspect -f '{{.State.Running}}' drive-drive-1)" = true ] || {
-  echo "FAILED: the file server stopped:"; "${COMPOSE[@]}" logs --tail 30; exit 1; }
-"${COMPOSE[@]}" exec -T drive testparm -s >/dev/null 2>&1 || { echo "FAILED: smb.conf has a problem:"; "${COMPOSE[@]}" exec -T drive testparm -s; exit 1; }
+sleep 5
+# running and not crash-looping (a restarting container looks "running" for a moment)
+[ "$(docker inspect -f '{{.State.Running}} {{.State.Restarting}}' drive-drive-1)" = "true false" ] || {
+  echo "FAILED: the file server won't stay up. Its last words:"; "${COMPOSE[@]}" logs --tail 30; exit 1; }
+"${COMPOSE[@]}" exec -T drive testparm -s >/dev/null 2>&1 || {
+  echo "FAILED: smb.conf has a problem (or the server stopped):"; "${COMPOSE[@]}" exec -T drive testparm -s; "${COMPOSE[@]}" logs --tail 30; exit 1; }
 
 echo "== your login (user: aiden)"
 if [ "${1:-}" = password ] || ! "${COMPOSE[@]}" exec -T drive pdbedit -L 2>/dev/null | grep -q '^aiden:'; then
