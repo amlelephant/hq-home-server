@@ -12,7 +12,8 @@ MEDIA = "/srv/media"
 CHAT = "https://@HQ_NAME@"  # the installer fills in hq's Tailscale name
 VAULT = "https://vault." + "@HQ_NAME@".split(".", 1)[-1]  # the storage server, on the same tailnet
 PAUSED = Path("/var/lib/hq-status/gpu.json")  # hq-gpu-switch: is the assistant's model making room for a training job?
-COPIES = Path("/var/lib/hq-vault")  # hq-vault's results: photos.json and backups.json
+JOBS = Path("/srv/hq/shared/jobs")  # hq-job's list, one file per job
+COPIES = Path("/var/lib/hq-vault")  # hq-vault's results: photos.json, files.json and backups.json
 
 
 def row(text, fine):
@@ -83,11 +84,21 @@ def health(container):
 
 
 def paused():
-    """The model is off on purpose, for a training job. hq-gpu-guard brings it back if the job dies."""
+    """The model is off on purpose: it was paused, and a job for the graphics card is still going or next in line.
+    Paused with no job left means it didn't come back, which is a problem (hq-gpu-guard keeps trying)."""
     try:
-        return json.loads(PAUSED.read_text())["paused"] is True
+        if json.loads(PAUSED.read_text())["paused"] is not True:
+            return False
     except (OSError, ValueError, KeyError, TypeError):
         return False
+    for p in JOBS.glob("*.json"):
+        try:
+            job = json.loads(p.read_text())
+            if job["gpu"] and job["state"] in ("waiting", "pausing chat", "running") and Path(f"/proc/{int(job['pid'])}").exists():
+                return True
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return False
 
 
 def chat():
@@ -119,8 +130,8 @@ def ask_vault():
 def vault(data):
     if data is None:
         return row("Not answering", False)
-    for name, down in (("media", "Media down"), ("photos", "Photos down")):
-        if data["services"][name] == "down":
+    for name, down in (("media", "Media down"), ("photos", "Photos down"), ("drive", "Drive down")):
+        if data["services"].get(name) == "down":
             return row(down, False)
     if data["ssd"]["free"] / data["ssd"]["total"] < 0.10:
         return row("System disk nearly full", False)
@@ -147,8 +158,8 @@ def vault_place(data, name):
 
 
 def copies():
-    """Photos to hq and hq's backups to vault: the worse of the two."""
-    results = [json.loads(p.read_text()) for p in (COPIES / "photos.json", COPIES / "backups.json") if p.exists()]
+    """Photos and files to hq, and hq's backups to vault: the worst of the three."""
+    results = [json.loads(p.read_text()) for p in (COPIES / f"{n}.json" for n in ("photos", "files", "backups")) if p.exists()]
     if not results or not Path("/etc/systemd/system/timers.target.wants/hq-vault.timer").exists():
         return row("Not set up", True)
     failed = [r for r in results if not r["ok"]]

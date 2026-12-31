@@ -1,0 +1,236 @@
+#!/usr/bin/python3 -I
+"""Nightly copies between hq and vault, over Tailscale. Runs on hq as root.
+
+  hq-vault            all three jobs (what the timer runs)
+  hq-vault photos     fetch vault's photos onto hq's media drive
+  hq-vault files      fetch the network drive's Files folder onto hq's media drive
+  hq-vault backups    copy hq's finished backups to vault
+  hq-vault check      can hq log in to vault for each job?
+  hq-vault init       make the empty backup repository on vault (once, by the installer)
+
+hq does all the reaching out. Its photo and file logins on vault can only read those folders, and its backup
+login only sees one folder there with a size limit. vault has no login on hq at all.
+File names go only to a root-only log; the journal just gets ok or failed.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile, time
+from datetime import date, timedelta
+from pathlib import Path
+
+CONF = json.loads(Path(os.environ.get("HQ_VAULT_CONF", "/etc/hq-vault/config.json")).read_text())
+ADDRESS = CONF["address"]                      # vault's Tailscale address
+KEYS = Path(CONF["keys"])                      # photos_key, backup_key, known_hosts
+MOUNT = Path(CONF["mount"])                    # hq's media drive
+PHOTOS = Path(CONF["photos"])                  # current/ is the copy, removed/<date>/ is what vault deleted or changed
+REPO = Path(CONF["repo"])                      # hq's own restic repository
+PASSWORD = Path(CONF["password"])              # the same password opens both repositories
+FILES = Path(CONF["files"])                    # the same two folders, for the network drive
+STATE = Path(CONF["state"])
+LOG = Path(CONF["log"])
+KEEP_REMOVED_DAYS = 90
+MOST_DELETIONS = 1000                          # more than this in one night looks like a mistake, so stop and say so
+MIN_FREE = CONF.get("min_free_gb", 100) * 10**9
+LIMIT = CONF.get("limit_gb", 500) * 10**9        # vault enforces this too; checking first avoids filling it to the brim
+PHOTO_MARKER, FILE_MARKER = ".hq-photos", ".hq-files"  # these live on vault: no marker means its drive isn't mounted
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+class Failed(Exception):
+    """A plain reason that's safe to print: never a file name."""
+
+
+def log(message):
+    with open(LOG, "a") as f:
+        f.write(f"{time.strftime('%F %T')} {message}\n")
+
+
+def ssh(key):
+    return ["/usr/bin/ssh", "-i", str(KEYS / key), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={KEYS / 'known_hosts'}",
+            "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
+
+
+def run(*args, env=None, ok=(0,)):
+    """Runs a command with its output in the log. Returns the exit code, or raises if it isn't in ok."""
+    with open(LOG, "a") as f:
+        code = subprocess.run([str(a) for a in args], stdin=subprocess.DEVNULL, stdout=f, stderr=f,
+                              env=env or {"PATH": "/usr/bin:/bin"}).returncode
+    if code not in ok:
+        raise subprocess.CalledProcessError(code, str(args[0]))
+    return code
+
+
+def rsync(*args, ok=(0,)):
+    return run("/usr/bin/rsync", "-e", " ".join(ssh("photos_key")), *args, ok=ok)
+
+
+def source(path="", login="photoread"):
+    return f"{login}@{ADDRESS}:{path}"
+
+
+def check_drive():
+    if not os.path.ismount(MOUNT):
+        raise Failed("hq's media drive isn't mounted")
+
+
+def fetch_marker(what, login, marker):
+    with tempfile.TemporaryDirectory() as d:
+        code = rsync("-t", source(marker, login), d + "/", ok=(0, 12, 23, 255))
+        if code == 255:
+            raise Failed(f"can't log in to vault for {what}")
+        if code or not Path(d, marker).is_file():
+            raise Failed(f"vault's drive for {what} isn't there")
+
+
+def drop_old_removed(removed):
+    """Deletes removed/<date> folders past their time. Only real folders with a date for a name."""
+    oldest = date.today() - timedelta(days=KEEP_REMOVED_DAYS)
+    for p in removed.iterdir():
+        if DAY.fullmatch(p.name) and p.is_dir() and not p.is_symlink() and date.fromisoformat(p.name) < oldest:
+            shutil.rmtree(p)
+
+
+# plain files and folders only: no links, devices, owners or permissions from vault
+PLAIN = ("-rt", "--partial", "--chmod=D700,F600", "--stats", "--delete")
+
+
+def mirror(what, login, marker, to, skip=()):
+    """Makes to/current the same as vault's folder. What vault deleted or changed is kept in to/removed/<date>."""
+    check_drive()
+    fetch_marker(what, login, marker)
+    current, removed = to / "current", to / "removed"
+    for d in (to, current, removed):
+        d.mkdir(mode=0o700, exist_ok=True)
+    if shutil.disk_usage(to).free < MIN_FREE:
+        raise Failed("hq's media drive is nearly full")
+    # A read error on vault makes rsync skip its deletions.
+    code = rsync(*PLAIN, f"--max-delete={MOST_DELETIONS}", "--backup", f"--backup-dir={removed / date.today().isoformat()}",
+                 *(f"--exclude={s}" for s in (*skip, f"/{marker}")), source("", login), f"{current}/", ok=(0, 24, 25))
+    if code == 25:
+        raise Failed(f"more than {MOST_DELETIONS} {what} disappeared from vault in one day, so not all were removed here")
+    drop_old_removed(removed)
+    return sum(len(files) for _, _, files in os.walk(current))
+
+
+def photos():
+    # Thumbnails and converted videos can be made again. The database dumps are copied below.
+    count = mirror("photos", "photoread", PHOTO_MARKER, PHOTOS, ("/thumbs/", "/encoded-video/", "/backups/"))
+    # Immich's own database dumps: it already keeps two weeks of them, so just match it.
+    # 12 or 23 means there's no such folder on vault (yet): the result then says database False.
+    (PHOTOS / "database").mkdir(mode=0o700, exist_ok=True)
+    dumps = rsync(*PLAIN, source("backups/"), f"{PHOTOS / 'database'}/", ok=(0, 12, 23, 24))
+    return {"files": count, "database": dumps not in (12, 23) and any((PHOTOS / "database").iterdir())}
+
+
+def files():
+    return {"files": mirror("files", "fileread", FILE_MARKER, FILES)}
+
+
+def restic(*args, capture=False):
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(STATE), "RESTIC_CACHE_DIR": str(STATE / "cache"),
+           "RESTIC_REPOSITORY": f"sftp:hqbackup@{ADDRESS}:/restic", "RESTIC_PASSWORD_FILE": str(PASSWORD),
+           "RESTIC_FROM_REPOSITORY": str(REPO), "RESTIC_FROM_PASSWORD_FILE": str(PASSWORD)}
+    command = " ".join([*ssh("backup_key"), f"hqbackup@{ADDRESS}", "-s", "sftp"])
+    args = ["/usr/bin/restic", "-o", f"sftp.command={command}", "--retry-lock", "30m", *args]
+    if not capture:
+        return run(*args, env=env)
+    with open(LOG, "a") as f:
+        return json.loads(subprocess.run(args, env=env, check=True, stdout=subprocess.PIPE, stderr=f,
+                                         stdin=subprocess.DEVNULL).stdout)
+
+
+def newest_here():
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(STATE), "RESTIC_CACHE_DIR": str(STATE / "cache"),
+           "RESTIC_REPOSITORY": str(REPO), "RESTIC_PASSWORD_FILE": str(PASSWORD)}
+    out = subprocess.run(["/usr/bin/restic", "--retry-lock", "30m", "snapshots", "--host", "hq", "--json"],
+                         env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    times = [s["time"] for s in json.loads(out)]
+    if not times:
+        raise Failed("hq has no backups of its own yet")
+    return max(times)
+
+
+def backup_login():
+    batch = subprocess.run([*ssh("backup_key"), f"hqbackup@{ADDRESS}", "-s", "sftp"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if batch.returncode == 255:
+        raise Failed("can't log in to vault for backups")
+
+
+def forget():
+    # the same history hq keeps for itself (setup/ops/hq-backup)
+    restic("forget", "--host", "hq", "--group-by", "host", "--keep-daily", "7", "--keep-weekly", "4",
+           "--keep-monthly", "6")
+    restic("prune")   # always, so data left by a copy that was cut off doesn't pile up
+
+
+def backups():
+    check_drive()
+    backup_login()
+    if sum(p.lstat().st_size for p in REPO.rglob("*") if p.is_file()) > LIMIT * 0.95:
+        raise Failed(f"hq's backups have outgrown their {LIMIT // 10**9} GB on vault")
+    newest = newest_here()
+    restic("unlock")  # clears only stale locks, e.g. after a power cut
+    forget()          # first, so a full folder on vault gets room before new data arrives
+    restic("copy", "--host", "hq")
+    if newest not in {s["time"] for s in restic("snapshots", "--host", "hq", "--json", capture=True)}:
+        raise Failed("the newest backup didn't arrive on vault")
+    # vault's drives are used ones, so really read a different thirtieth of the data back each night
+    restic("check", f"--read-data-subset={date.today().toordinal() % 30 + 1}/30")
+    return {"newest": newest, "bytes": restic("stats", "--mode", "raw-data", "--json", capture=True)["total_size"]}
+
+
+def save(name, **values):
+    """One small file per job, for the dashboard: ok, when, and why not."""
+    tmp = STATE / f"{name}.tmp"
+    tmp.write_text(json.dumps(values))
+    tmp.replace(STATE / f"{name}.json")
+
+
+def job(name, work):
+    log(f"== {name}")
+    try:
+        details = work()
+    except Exception as e:
+        reason = str(e) if isinstance(e, Failed) else "something went wrong"
+        log(f"FAILED {name}: {e!r}")
+        save(name, ok=False, time=time.time(), reason=reason)
+        print(f"{name} FAILED: {reason} (details: sudo tail -30 {LOG})")
+        return False
+    save(name, ok=True, time=time.time(), **details)
+    print(f"{name} ok: " + ", ".join(f"{k} {v}" for k, v in details.items()))
+    return True
+
+
+def main():
+    os.umask(0o077)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    want = sys.argv[1] if len(sys.argv) > 1 else "all"
+    if want == "init":
+        try:
+            backup_login()
+            restic("init", "--copy-chunker-params")
+        except (Failed, subprocess.CalledProcessError) as e:
+            print(f"couldn't make the backup repository on vault: {e if isinstance(e, Failed) else 'see the log'}")
+            return 1
+        return 0
+    if want == "check":
+        good = True
+        for name, test in (("photos", lambda: fetch_marker("photos", "photoread", PHOTO_MARKER)),
+                           ("files", lambda: fetch_marker("files", "fileread", FILE_MARKER)), ("backups", backup_login)):
+            try:
+                test()
+                print(f"{name}: ok")
+            except Failed as e:
+                print(f"{name}: {e}")
+                good = False
+        return 0 if good else 1
+    jobs = {"photos": photos, "files": files, "backups": backups}
+    if want not in ("all", *jobs):
+        print(__doc__)
+        return 2
+    # one failing never stops the other
+    return 0 if all([job(n, w) for n, w in jobs.items() if want in ("all", n)]) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -38,6 +38,9 @@ hq_render "$HERE/hq-status" /usr/local/sbin/hq-status 755
 install -m 644 -o root -g root "$HERE"/hq-{backup,status}.{service,timer} /etc/systemd/system/
 systemctl daemon-reload
 
+# kernel and graphics driver updates wait for a person, since they need a restart
+install -m 644 -o root -g root "$HERE/52-hq-drivers" /etc/apt/apt.conf.d/52-hq-drivers
+
 echo "== first backup and restore test"
 systemctl start hq-backup.service || {
   echo "FAILED. Last lines of the log (may contain file names):"

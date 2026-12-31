@@ -31,8 +31,12 @@ Satisfactory, 3 days for Minecraft).
 **Helpers that use Claude** (`setup/admin`, `setup/calendar`): a morning pass over my calendar, email and course
 due dates, run headless with a narrow tool allowlist. Every change it makes is recorded and can be undone.
 
-**Drive** (`stacks/drive/`): a network drive in File Explorer, served by Samba in a container over Tailscale.
-It's a set of places, each a folder in the drive, so a NAS later is one more line and one re-run.
+**Storage server** (`setup/vault/`): a second machine, vault, runs Jellyfin, photo backup (Immich) and the network drive.
+Every night hq fetches its photos and files, keeping deleted ones for 90 days, and sends it a copy of hq's own backups.
+hq's logins there can't do anything else, and vault has no login on hq.
+
+**Drive** (`stacks/drive/`): the network drive as it was when hq ran it: Samba in a container over Tailscale. It has moved to
+vault, so this isn't installed any more.
 
 **Ops** (`setup/ops/`): nightly restic backups to a second disk, with a restore test on every run, plus status
 checks, a GPU power limit, and a heartbeat.

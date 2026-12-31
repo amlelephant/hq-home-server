@@ -2,7 +2,8 @@
 
 Backups are on the 2 TB drive at `/srv/media/backups/restic`, encrypted.
 You need the password saved off hq (on hq: `/etc/hq-backup/password`).
-They do not survive losing the whole machine. Off-site backup is still to do.
+A second copy is on vault, the storage server, at `/srv/store/hq-backups/restic`, made every night by `setup/vault`.
+It opens with the same password. Both machines are in the same house: there is no off-site backup.
 
 On hq, or on any Linux machine with restic and that drive mounted:
 
