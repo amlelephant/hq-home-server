@@ -2,18 +2,20 @@
 - Services:
     - Tasks:
         href: https://{{HOMEPAGE_VAR_HQ_NAME}}/tasks
-    - Admin:
-        href: https://{{HOMEPAGE_VAR_HQ_NAME}}/tasks/admin
     - Fitness:
         href: https://{{HOMEPAGE_VAR_HQ_NAME}}/fitness
     - Chat:
         href: https://{{HOMEPAGE_VAR_HQ_NAME}}/chat
+    - Media:
+        href: https://vault.{{HOMEPAGE_VAR_HQ_NET}}
     - Satisfactory:
         description: "{{HOMEPAGE_VAR_HQ_IP}}, port 7777"
     - Minecraft:
         description: "{{HOMEPAGE_VAR_HQ_IP}} (Java, Paper)"
     - Drive:
         description: '\\{{HOMEPAGE_VAR_HQ_IP}}\drive in File Explorer'
+    - Admin:
+        href: https://{{HOMEPAGE_VAR_HQ_NAME}}/tasks/admin
     - Uptime Kuma:
         href: http://hq:3001
         siteMonitor: http://uptime-kuma:3001
@@ -96,3 +98,63 @@
                     to: ""
                   - value: -1
                     to: "Hot"
+
+# The storage server. hq asks it once a minute (hq-status), so this is the same feed as System.
+- Vault:
+    - Vault:
+        widget:
+          type: customapi
+          url: http://status:8080/
+          refreshInterval: 30000
+          display: list
+          mappings:
+            - label: Server
+              field: vault.text
+              additionalField:
+                field: vault.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Problem"
+            - label: Drives
+              field: vault_drives.text
+              additionalField:
+                field: vault_drives.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Problem"
+            - label: Movies and shows
+              field: vault_media.text
+              additionalField:
+                field: vault_media.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Problem"
+            - label: Photos
+              field: vault_photos.text
+              additionalField:
+                field: vault_photos.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Problem"
+            - label: Nightly copies
+              field: copies.text
+              additionalField:
+                field: copies.state
+                color: adaptive   # green if 1, red if -1
+                remap:
+                  - value: 1
+                    to: ""
+                  - value: -1
+                    to: "Failed or late"

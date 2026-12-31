@@ -16,3 +16,5 @@ layout:
       header: false
   - System:
       header: false
+  - Vault:
+      header: false

@@ -401,6 +401,10 @@ def run_tasks():
     check("no apply button", "/tasks/admin/apply" not in page and "Apply" not in page)
     check("same header everywhere", all('aria-current=page>' + n in p and "<nav>" in p for n, p in (
         ("Admin", page), ("Tasks", t("/", token=GOOD)[2]), ("Chat", ask("/", token=GOOD)[2]))))
+    for name, p in (("tasks", t("/", token=GOOD)[2]), ("chat", ask("/", token=GOOD)[2])):
+        bar, menu = p.split("<nav>")[1].split("</nav>")[0], p.split('<details class="menu">')[1].split("</details>")[0]
+        check(f"admin and media are in the {name} menu, not the bar", "Admin" not in bar and "Media" not in bar
+              and 'href="/tasks/admin"' in menu and f'href="https://vault.{NAME.split(".", 1)[1]}"' in menu)
     check("admin page needs a login", "Proposed" not in t("/admin")[2])
     req = os.path.join(os.path.dirname(EXPORT), "..", "requests")
     check("run now refused from another site", t("/admin/run", "POST", {}, GOOD, "https://evil.example")[0] == 403)
