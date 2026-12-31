@@ -386,7 +386,7 @@ def task_body(row, problem="", typed=None, now=None):
 
 NAV = (("hq", "http://hq/"), ("Tasks", "/tasks"), ("Fitness", "/fitness"), ("Chat", "/chat"))
 # opened less often, so they're in every page's ☰ menu instead. Media is Jellyfin on vault, the storage server
-MORE = (("Admin", "/tasks/admin"), ("Audiobooks", "/audiobooks"), ("Media", "https://vault." + os.environ.get("HQ_NAME", "hq.example.ts.net").split(".", 1)[-1]))
+MORE = (("Admin", "/tasks/admin"), ("Audiobooks", "/audiobooks"), ("Photos", "/photos"), ("Media", "https://vault." + os.environ.get("HQ_NAME", "hq.example.ts.net").split(".", 1)[-1]))
 
 
 MENU_ICON = ('<svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true"><path d="M1 1h16M1 7h16M1 13h16" '
@@ -395,7 +395,7 @@ MENU_ICON = ('<svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true"
 
 def nav(title, current, logout="/tasks/logout", menu=(), here="", extra=""):
     """The same header on every page: its name, the apps (hq, Tasks, Fitness, the assistant), and a ☰ menu holding
-    the app's other pages, Admin, Audiobooks, Media and Sign out. menu: [(name, href)]; here: the name of the page shown. extra: more HTML
+    the app's other pages, Admin, Audiobooks, Photos, Media and Sign out. menu: [(name, href)]; here: the name of the page shown. extra: more HTML
     for the menu, like a button. No script: the menu is a plain <details>."""
     links = "".join(f'<a href="{href}"{" aria-current=page" if name == current else ""}>{name}</a>' for name, href in NAV)
     items = "".join(f'<a href="{h}"{" aria-current=page" if n == here else ""}>{n}</a>' for n, h in (*menu, *MORE))

@@ -25,6 +25,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder out
 import tasks as tasklist  # noqa: E402
 import books  # noqa: E402
+import photos  # noqa: E402
+import vault  # noqa: E402
 import fitness  # noqa: E402
 
 NAME = os.environ.get("HQ_NAME", "hq.example.ts.net")  # hq's Tailscale name: the service file sets it at install
@@ -44,8 +46,11 @@ ADMIN_REPORTS = os.environ.get("WEB_ADMIN_REPORTS", "/srv/hq/shared/admin")
 ADMIN_REQUESTS = os.environ.get("WEB_ADMIN_REQUESTS", "/srv/hq/shared/requests")
 FITNESS_SOCKET = os.environ.get("WEB_FITNESS_SOCKET", "/run/hq-web-chat/fitness.sock")
 BOOKS_SOCKET = os.environ.get("WEB_BOOKS_SOCKET", "/run/hq-web-chat/books.sock")
-# the key to Audiobookshelf on vault: a file only root can read, handed over by systemd (install.sh asks for it once)
-BOOKS_KEY = os.environ.get("WEB_BOOKS_KEY", os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent"), "audiobooks-key"))
+PHOTOS_SOCKET = os.environ.get("WEB_PHOTOS_SOCKET", "/run/hq-web-chat/photos.sock")
+# the keys to Audiobookshelf and Immich on vault: files only root can read, handed over by systemd (install.sh asks once)
+KEYS = os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent")
+BOOKS_KEY = os.environ.get("WEB_BOOKS_KEY", os.path.join(KEYS, "audiobooks-key"))
+PHOTOS_KEY = os.environ.get("WEB_PHOTOS_KEY", os.path.join(KEYS, "photos-key"))
 FITNESS_DB = os.environ.get("WEB_FITNESS_DB", "/srv/hq/private/web/fitness.db")
 WORKOUTS_OUT = os.environ.get("WEB_WORKOUTS_OUT", "/srv/hq/shared/workouts/out")
 PROGRAM_EXPORT = os.environ.get("WEB_PROGRAM_EXPORT", "/srv/hq/shared/fitness/program.json")
@@ -219,8 +224,10 @@ ICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0
         "%3Ccircle cx='16' cy='16' r='2.5' fill='%23fff'/%3E%3C/svg%3E")
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.js"), "rb") as f:
     LIVE_JS = f.read()
-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "books.js"), "rb") as f:
-    BOOKS_JS = f.read()
+SCRIPTS = {}
+for script in ("books.js", "photos.js"):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), script), "rb") as f:
+        SCRIPTS[script] = f.read()
 RECENT = 15 * 60  # a fresh visit or reload of the chat shows the last 15 minutes
 
 
@@ -260,7 +267,7 @@ def page(body, css="", head="", dark=None):
 
 def login_page(problem="", app="chat"):
     return page(
-        f'<main><h1>{ {"tasks": "Tasks", "fitness": "Fitness", "audiobooks": "Audiobooks"}.get(app, "Chat") }</h1><form method="post" action="/{app}/login">'
+        f'<main><h1>{ {"tasks": "Tasks", "fitness": "Fitness", "audiobooks": "Audiobooks", "photos": "Photos"}.get(app, "Chat") }</h1><form method="post" action="/{app}/login">'
         '<input type="text" name="username" value="aiden" autocomplete="username" readonly hidden>'
         '<input type="password" name="password" aria-label="Password" placeholder="Password" '
         'autocomplete="current-password" required autofocus>'
@@ -831,6 +838,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/login":
             return self.login(form)
         if path == "/logout":
+            VaultHandler.lately.clear()
             if token:
                 try:
                     matrix("POST", "logout", token, {})
@@ -1070,17 +1078,30 @@ class FitnessHandler(Handler):
         self.go(f"/fitness/log?saved={path.strip('/')}#{path.strip('/')}")
 
 
-class BooksHandler(Handler):
-    """Audiobooks. The browser only ever talks to hq: covers and sound pass through here, so the key never leaves it."""
-    app = "audiobooks"
+class VaultHandler(Handler):
+    """Pages over a service on vault. The browser only ever talks to hq: pictures and sound pass through here, so the service's
+    key never leaves it."""
     csp = CSP.replace("img-src data:", "img-src 'self' data:; media-src 'self'")
-    shelf = None
+    store = None  # None until there's a key
+    name, wrap, css = "", staticmethod(lambda: ""), ""
+    lately = {}  # logins Matrix said yes to in the last 30 seconds: a page of photos asks a hundred times at once
+
+    def me_lately(self, token):
+        key, now = hashlib.sha256(token.encode()).digest(), time.time()
+        if self.lately.get(key, 0) > now:
+            return True
+        if not self.me(token):
+            return False
+        for old in [k for k, until in list(self.lately.items()) if until < now]:
+            self.lately.pop(old, None)
+        self.lately[key] = now + 30
+        return True
 
     def signed_in(self, quiet=False):
-        """quiet: covers, sound and the player's own requests get a bare status, not a page."""
+        """quiet: pictures, sound and the scripts' own requests get a bare status, not a page."""
         token = self.token()
         try:
-            if token and self.me(token):
+            if token and (self.me_lately(token) if quiet else self.me(token)):
                 return True
         except Down:
             self.top(503) if quiet else self.waiting()
@@ -1090,115 +1111,196 @@ class BooksHandler(Handler):
         elif self.command == "POST":
             self.signed_out()
         else:
-            self.show(login_page(app="audiobooks"), extra=[self.cookie("", 0)] if token else [])
+            self.show(login_page(app=self.app), extra=[self.cookie("", 0)] if token else [])
         return False
 
     def body(self, inner, status=200):
-        self.show(page(inner + books.player(), books.CSS), status)
+        self.show(page(inner + self.wrap(), self.css), status)
 
-    def do_GET(self):
-        path = self.route_path()
-        if path == "/books.js":
-            self.top(kind="text/javascript; charset=utf-8")
-            return self.wfile.write(BOOKS_JS)
-        what, _, rest = path[1:].partition("/")
-        number, _, file = rest.partition("/")
-        if path != "/" and not (what in ("book", "state", "cover", "audio") and books.ITEM.fullmatch(number)
-                                and (re.fullmatch(r"\d{1,20}", file) if what == "audio" else not file)):
-            return self.show(page("Not found"), 404)
-        quiet = what in ("state", "cover", "audio")
-        if not self.signed_in(quiet):
-            return
+    def data(self, value):
+        self.top(kind="application/json")
+        self.wfile.write(json.dumps(value).encode())
+
+    def script(self, name):
+        self.top(kind="text/javascript; charset=utf-8")
+        self.wfile.write(SCRIPTS[name])
+
+    def from_vault(self, work, quiet=False):
+        """Runs work(), and says so plainly when vault can't be asked or has no such thing."""
         try:
-            if self.shelf is None:
-                raise books.NoShelf("no key")
-            if path == "/":
-                return self.body(books.home_body(self.shelf.books()))
-            if what == "book":
-                return self.body(books.book_body(self.shelf.book(number)))
-            if what == "state":
-                data = json.dumps(self.shelf.book(number)).encode()
-                self.top(kind="application/json")
-                return self.wfile.write(data)
-            if what == "cover":
-                return self.pass_on(f"/api/items/{number}/cover?width=600&format=jpeg", "image/", 7 * 86400)
-            self.pass_on(f"/api/items/{number}/file/{file}", "audio/", 3600)
-        except books.Gone:
-            self.top(404) if quiet else self.body(books.trouble_body('That book is gone. <a href="/audiobooks">All books</a>'), 404)
-        except books.NoShelf:
-            words = ("The audiobook page isn't set up yet: run its installer on hq." if self.shelf is None
-                     else "Can't reach the audiobooks on vault right now.")
-            self.top(503) if quiet else self.body(books.trouble_body(words), 503)
+            if self.store is None:
+                raise vault.Away("no key")
+            work()
+        except vault.Gone:
+            self.top(404) if quiet else self.body(self.trouble(f'That\'s gone. <a href="/{self.app}">Back to {self.name}</a>'), 404)
+        except vault.Away:
+            words = (f"The {self.name} page isn't set up yet: run its installer on hq." if self.store is None
+                     else f"Can't reach the {self.name} on vault right now.")
+            self.top(503) if quiet else self.body(self.trouble(words), 503)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            pass  # he skipped ahead or closed the page
+            pass  # skipped ahead, or closed the page
 
-    def pass_on(self, path, kind, keep):
-        """A cover or a piece of sound, straight through. Players ask for pieces (Range), so skipping doesn't load the whole book."""
+    def pass_on(self, path, kind, keep, body=None, name=""):
+        """A picture, a piece of sound or video, or a download, straight through. Players ask for pieces (Range), so skipping
+        doesn't load the whole file. name: saved under it instead of shown."""
         wanted = self.headers.get("Range") or ""
-        with self.shelf.open(path, headers={"Range": wanted} if books.RANGE.fullmatch(wanted) else None) as answer:
+        with self.store.open(path, "GET" if body is None else "POST", body, {"Range": wanted} if vault.RANGE.fullmatch(wanted) else None) as answer:
             got = answer.headers.get("Content-Type", "")
             if not got.startswith(kind):
-                raise books.Gone(path)
+                raise vault.Gone(path)
             self.send_response(answer.status)
-            for name in ("Content-Length", "Content-Range", "Accept-Ranges"):
-                if answer.headers.get(name):
-                    self.send_header(name, answer.headers[name])
-            for name, value in (("Content-Type", got), ("Cache-Control", f"private, max-age={keep}"), ("Content-Security-Policy", CSP),
-                                ("X-Content-Type-Options", "nosniff")):
-                self.send_header(name, value)
+            for key in ("Content-Length", "Content-Range", "Accept-Ranges"):
+                if answer.headers.get(key):
+                    self.send_header(key, answer.headers[key])
+            for key, value in (("Content-Type", got), ("Cache-Control", f"private, max-age={keep}" if keep else "no-store"),
+                               ("Content-Security-Policy", CSP), ("X-Content-Type-Options", "nosniff"),
+                               *([("Content-Disposition", photos.attachment(name))] if name else [])):
+                self.send_header(key, value)
             self.end_headers()
             self.connection.settimeout(120)  # a paused player stops reading; it asks again when it needs more
             while piece := answer.read(65536):
                 self.wfile.write(piece)
 
+    def sent(self, most):
+        """The body of a POST from this site, or None after refusing it."""
+        size = self.headers.get("Content-Length", "")
+        if self.headers.get("Origin") != ORIGIN:
+            self.show(page("Refused"), 403)
+        elif not (size.isascii() and size.isdigit()) or int(size) > most:
+            self.show(page("Refused"), 413)
+        else:
+            return self.rfile.read(int(size)).decode("utf-8", "replace")
+        return None
+
+
+class BooksHandler(VaultHandler):
+    app, name, css = "audiobooks", "audiobooks", books.CSS
+    wrap, trouble = staticmethod(books.player), staticmethod(books.trouble_body)
+
+    def do_GET(self):
+        path = self.route_path()
+        if path == "/books.js":
+            return self.script("books.js")
+        what, _, rest = path[1:].partition("/")
+        number, _, file = rest.partition("/")
+        if path != "/" and not (what in ("book", "state", "cover", "audio") and vault.ITEM.fullmatch(number)
+                                and (re.fullmatch(r"\d{1,20}", file) if what == "audio" else not file)):
+            return self.show(page("Not found"), 404)
+        quiet = what in ("state", "cover", "audio")
+        if self.signed_in(quiet):
+            self.from_vault({
+                "": lambda: self.body(books.home_body(self.store.books())),
+                "book": lambda: self.body(books.book_body(self.store.book(number))),
+                "state": lambda: self.data(self.store.book(number)),
+                "cover": lambda: self.pass_on(f"/api/items/{number}/cover?width=600&format=jpeg", "image/", 7 * 86400),
+                "audio": lambda: self.pass_on(f"/api/items/{number}/file/{file}", "audio/", 3600)}[what], quiet)
+
     def do_POST(self):
         path = self.route_path()
         if path in ("/login", "/logout"):
             return Handler.do_POST(self)
-        if self.headers.get("Origin") != ORIGIN:
-            return self.show(page("Refused"), 403)
-        size = self.headers.get("Content-Length", "")
-        if not (size.isascii() and size.isdigit()) or int(size) > 4096:
-            return self.show(page("Refused"), 413)
-        sent = self.rfile.read(int(size)).decode("utf-8", "replace")
+        sent = self.sent(4096)
+        if sent is None:
+            return
         if path not in ("/place", "/finished"):
             return self.show(page("Not found"), 404)
-        if not self.signed_in(quiet=path == "/place"):
+        quiet = path == "/place"
+        if not self.signed_in(quiet):
             return
         try:
-            if path == "/place":  # from the player, every 15 seconds and on pause
+            if quiet:  # from the player, every 15 seconds and on pause
                 form = json.loads(sent)
                 number, at, finished = str(form["id"]), float(form["at"]), form.get("finished") is True
             else:
                 form = {k: v[0] for k, v in parse_qs(sent).items()}
                 number, at, finished = form["id"], 0.0, form.get("value") == "1"
-            if not books.ITEM.fullmatch(number) or not 0 <= at < 1e7:
+            if not vault.ITEM.fullmatch(number) or not 0 <= at < 1e7:
                 raise ValueError
         except (ValueError, KeyError, TypeError):
             return self.show(page("Refused"), 400)
-        try:
-            if self.shelf is None:
-                raise books.NoShelf("no key")
-            self.shelf.save(number, at, finished)
-        except books.Gone:
-            return self.top(404)
-        except books.NoShelf:
-            return self.top(503) if path == "/place" else self.body(books.trouble_body("Can't reach the audiobooks on vault right now. Nothing changed."), 503)
-        self.top(204) if path == "/place" else self.go(f"/audiobooks/book/{number}")
+
+        def save():
+            self.store.save(number, at, finished)
+            self.top(204) if quiet else self.go(f"/audiobooks/book/{number}")
+        self.from_vault(save, quiet)
 
 
-def open_shelf():
+class PhotosHandler(VaultHandler):
+    """Photos: looking and downloading only."""
+    app, name, css = "photos", "photos", photos.CSS
+    wrap, trouble = staticmethod(photos.viewer), staticmethod(photos.trouble_body)
+    FILES = {"small": ("/api/assets/{}/thumbnail?size=thumbnail", "image/"), "large": ("/api/assets/{}/thumbnail?size=preview", "image/"),
+             "video": ("/api/assets/{}/video/playback", "video/"), "face": ("/api/people/{}/thumbnail", "image/")}
+
+    def do_GET(self):
+        path = self.route_path()
+        if path == "/photos.js":
+            return self.script("photos.js")
+        what, _, rest = path[1:].partition("/")
+        ask = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        album, person = ask.get("album", ""), ask.get("person", "")
+        known = (path in ("/", "/albums") or what == "month" and re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", rest)
+                 or what in (*self.FILES, "about", "original", "zip") and vault.ITEM.fullmatch(rest))
+        if not known or any(x and not vault.ITEM.fullmatch(x) for x in (album, person)):
+            return self.show(page("Not found"), 404)
+        quiet = what in (*self.FILES, "month", "about")
+        if not self.signed_in(quiet):
+            return
+        today, only = datetime.now(HOME_ZONE), photos.Photos.only(album, person, "favorites" in ask)
+
+        def home():
+            words = ask.get("q", "").strip()[:200]
+            if words:
+                return self.body(photos.search_body(self.store, words))
+            if album or person or "favorites" in ask:
+                return self.body(photos.part_body(self.store, album, person, "favorites" in ask))
+            self.body(photos.home_body(self.store, today))
+
+        def zipped():
+            found = self.store.album(rest)
+            self.zip(self.store.everything(photos.Photos.only(album=rest)), found["albumName"] or "album", today)
+
+        if what in self.FILES:
+            where, kind = self.FILES[what]
+            return self.from_vault(lambda: self.pass_on(where.format(rest), kind, 30 * 86400 if kind == "image/" else 3600), True)
+        self.from_vault({
+            "": home, "albums": lambda: self.body(photos.albums_body(self.store)),
+            "month": lambda: self.data(self.store.month(rest, only)), "about": lambda: self.data(self.store.about(rest)),
+            "original": lambda: self.pass_on(f"/api/assets/{rest}/original", "", 0, name=self.store.name(rest)), "zip": zipped}[what], quiet)
+
+    def zip(self, ids, name, today):
+        """The originals as one zip, made on vault while it downloads: nothing is stored anywhere."""
+        self.pass_on("/api/download/archive", "application/", 0, {"assetIds": ids}, photos.zip_name(name, today.date()))
+
+    def do_POST(self):
+        path = self.route_path()
+        if path in ("/login", "/logout"):
+            return Handler.do_POST(self)
+        sent = self.sent(300_000)
+        if sent is None:
+            return
+        if path != "/download":
+            return self.show(page("Not found"), 404)
+        if not self.signed_in():
+            return
+        ids = parse_qs(sent).get("ids", [""])[0].split(",")
+        if not 0 < len(ids) <= photos.MOST or not all(vault.ITEM.fullmatch(i) for i in ids):
+            return self.show(page("Refused"), 400)
+        self.from_vault(lambda: self.zip(ids, "photos", datetime.now(HOME_ZONE)))
+
+
+def open_store(path, make, url):
     try:
-        with open(BOOKS_KEY, encoding="ascii") as f:
+        with open(path, encoding="ascii") as f:
             key = f.read().strip()
     except (OSError, ValueError):
         return None
-    return books.Shelf(books.MANAGE, key) if re.fullmatch(r"[A-Za-z0-9._-]{20,2048}", key) else None
+    return make(url, key) if re.fullmatch(r"[A-Za-z0-9._-]{20,2048}", key) else None
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
-    request_queue_size = 32
+    request_queue_size = 256  # a page of photos asks for a hundred pictures at once
 
     def handle_error(self, request, client_address):
         import sys
@@ -1228,11 +1330,12 @@ if __name__ == "__main__":
     tasks_server = listen(TASKS_SOCKET, TaskHandler)
     threading.Thread(target=tasks_server.serve_forever, daemon=True).start()
     FitnessHandler.store = fitness.Fitness(FITNESS_DB)
-    BooksHandler.shelf = open_shelf()
-    books_server = listen(BOOKS_SOCKET, BooksHandler)
-    threading.Thread(target=books_server.serve_forever, daemon=True).start()
+    BooksHandler.store = open_store(BOOKS_KEY, books.Shelf, books.MANAGE)
+    PhotosHandler.store = open_store(PHOTOS_KEY, photos.Photos, photos.MANAGE)
+    for where, handler in ((BOOKS_SOCKET, BooksHandler), (PHOTOS_SOCKET, PhotosHandler)):
+        threading.Thread(target=listen(where, handler).serve_forever, daemon=True).start()
 
-    def photos():
+    def take_in():
         """Every few seconds: workout photos the reader finished, tasks the assistant added, and the program names."""
         while True:
             try:
@@ -1252,7 +1355,7 @@ if __name__ == "__main__":
                 print("photo import problem:", type(error).__name__, flush=True)
             time.sleep(PHOTO_POLL)
 
-    threading.Thread(target=photos, daemon=True).start()
+    threading.Thread(target=take_in, daemon=True).start()
     fitness_server = listen(FITNESS_SOCKET, FitnessHandler)
     threading.Thread(target=fitness_server.serve_forever, daemon=True).start()
     listen(SOCKET, Handler).serve_forever()

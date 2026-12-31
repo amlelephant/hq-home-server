@@ -3,53 +3,21 @@ storage server. This only shows them, so the iPhone apps and this page always ag
 The player is books.js. Audiobookshelf's own site stays up for fixing book details (Manage books in the ☰ menu).
 """
 import html
-import json
 import os
 import re
-import urllib.error
-import urllib.request
 
+import vault
 from tasks import nav
 
-ITEM = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-RANGE = re.compile(r"bytes=\d{0,15}-\d{0,15}")
 VAULT = "https://vault." + os.environ.get("HQ_NAME", "hq.example.ts.net").split(".", 1)[-1]
 MANAGE = os.environ.get("WEB_BOOKS_URL", VAULT + ":8444")
 MENU = (("Manage books", MANAGE),)
 
 
-class NoShelf(Exception):
-    """Audiobookshelf didn't answer, or refused the key."""
-
-
-class Gone(Exception):
-    """No such book."""
-
-
-class Shelf:
+class Shelf(vault.Store):
     def __init__(self, url, key):
-        self.url, self.key, self.library, self.lengths = url, key, None, {}
-
-    def open(self, path, method="GET", body=None, headers=None, timeout=20):
-        """The raw answer. The key goes in a header, never in a link, so it can't end up in a log or a page."""
-        data = None if body is None else json.dumps(body).encode()
-        ask = urllib.request.Request(self.url + path, data, {"Authorization": f"Bearer {self.key}",
-                                     "Content-Type": "application/json", **(headers or {})}, method=method)
-        try:
-            return urllib.request.urlopen(ask, timeout=timeout)
-        except urllib.error.HTTPError as error:
-            error.close()
-            raise (Gone if error.code in (404, 416) else NoShelf)(error.code) from None
-        except OSError:
-            raise NoShelf("no answer") from None
-
-    def ask(self, path, method="GET", body=None):
-        with self.open(path, method, body) as answer:
-            data = answer.read()
-        try:
-            return json.loads(data)
-        except ValueError:
-            return None  # "OK" after a change
+        super().__init__(url, {"Authorization": f"Bearer {key}"})
+        self.library, self.lengths = None, {}
 
     def places(self):
         return {p["libraryItemId"]: p for p in self.ask("/api/me")["mediaProgress"] if not p.get("episodeId")}
@@ -63,9 +31,9 @@ class Shelf:
             self.library = found[0]
         try:
             items = self.ask(f"/api/libraries/{self.library}/items?limit=0&minified=1&sort=media.metadata.title")["results"]
-        except Gone:
+        except vault.Gone:
             self.library = None  # it was removed and made again
-            raise NoShelf("library gone") from None
+            raise vault.Away("library gone") from None
         places = self.places()
         return [summary(item, places.get(item["id"])) for item in items if not item.get("isMissing")]
 
@@ -73,7 +41,7 @@ class Shelf:
         """One book with its files and chapters. Everything the player needs is in here."""
         item = self.ask(f"/api/items/{number}?expanded=1")
         if item.get("mediaType") != "book":
-            raise Gone(number)
+            raise vault.Gone(number)
         media, book = item["media"], summary(item, self.places().get(number))
         book["tracks"] = [{"ino": t["ino"], "start": t["startOffset"], "length": t["duration"]} for t in media["tracks"]]
         # a book without chapters gets one per file, so there's always something to jump to
@@ -96,7 +64,7 @@ class Shelf:
     def save(self, number, at, finished):
         length = self.lengths.get(number) or self.book(number)["length"]
         if not length:
-            raise Gone(number)
+            raise vault.Gone(number)
         at = length if finished else min(at, length)
         self.ask(f"/api/me/progress/{number}", "PATCH", {
             "currentTime": at, "duration": length, "progress": 1 if finished else at / length, "isFinished": finished})
