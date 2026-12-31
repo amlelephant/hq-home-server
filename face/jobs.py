@@ -8,6 +8,7 @@ from pathlib import Path
 FOLDER = Path(os.environ.get("BOT_JOBS", "/jobs"))
 GPU = Path(os.environ.get("BOT_GPU", "/status/gpu.json"))
 OVER = ("done", "failed", "stopped")
+HOLD = 6 * 3600  # the longest a finished job's news waits for the rest of the queue
 
 
 def all_jobs():
@@ -28,22 +29,37 @@ def took(job):
     return f"{hours}h {minutes}m" if hours else f"{minutes} min" if minutes else f"{int(seconds)} seconds"
 
 
-def report(job):
-    """One finished job, plainly: what, how it went, how long, and its last lines."""
-    how = {"done": "finished", "failed": f"failed (exit code {job.get('code')})" if job.get("code") is not None
-           else f"failed: {job.get('note', 'something went wrong')}", "stopped": "was stopped"}[job["state"]]
-    last = f"\nits last lines:\n{job['last']}" if job.get("last") else ""
-    return f'your job "{job["name"]}" {how} after {took(job)}.{last}'
+def how(job):
+    if job["state"] == "failed":
+        return f"failed (exit code {job['code']})" if job.get("code") is not None else f"failed: {job.get('note', 'something went wrong')}"
+    return {"done": "finished", "stopped": "was stopped"}[job["state"]]
+
+
+def report(over):
+    """The jobs that just ended, in one line: what, how it went, how long. Their output stays in hq-job log, except a
+    failed one's last line, which usually says why."""
+    said = []
+    for job in over:
+        last = (job.get("last") or "").strip().split("\n")[-1].strip()[:200] if job["state"] == "failed" else ""
+        said.append(f'"{job["name"]}" {how(job)} after {took(job)}' + (f". its last line: {last}" if last else ""))
+    if len(said) == 1:
+        return f"your job {said[0]}" + ("" if said[0].endswith(".") else ".")
+    return f"{len(said)} of your jobs are over: " + "; ".join(said) + "."
 
 
 def newly_over(store):
-    """Jobs that ended since she last looked, each once. The first look only remembers, so old ones aren't news."""
-    told = set(json.loads(store.get("jobs_told") or "null") or [])
-    first = store.get("jobs_told") is None
-    over = [j for j in all_jobs() if j.get("state") in OVER]
-    fresh = [] if first else [j for j in over if j["id"] not in told and time.time() - j.get("ended", 0) < 86400]
+    """Jobs that ended since she last told him, each once. While more are still lined up it waits, so a queue is one text
+    and not one each, but not past HOLD, and not when one failed. The first look only remembers, so old ones aren't news."""
+    told, now = json.loads(store.get("jobs_told") or "null"), time.time()
+    everything = all_jobs()
+    over = [j for j in everything if j.get("state") in OVER]
+    fresh = [] if told is None else [j for j in over if j["id"] not in told and now - j.get("ended", 0) < 86400]
+    # a day old and still "running" means hq restarted under it: that one never ends
+    more = any(j.get("state") not in OVER and now - j["made"] < 86400 for j in everything)
+    if fresh and more and all(j["state"] != "failed" for j in fresh) and now - min(j["ended"] for j in fresh) < HOLD:
+        return []  # not marked as told, so they're in the next one
     store.put("jobs_told", json.dumps(sorted({j["id"] for j in over})[-200:]))
-    return fresh
+    return sorted(fresh, key=lambda j: j["ended"])
 
 
 def status(task=""):
@@ -52,7 +68,7 @@ def status(task=""):
         return "you haven't run any jobs with hq-job yet"
     lines = []
     for j in reversed(jobs):
-        state = j["state"] if j["state"] not in OVER else report(j).split(" after ")[0].split('" ', 1)[1]
+        state = how(j) if j["state"] in OVER else j["state"]
         lines.append(f'"{j["name"]}": {state}' + (f", {took(j)} so far" if j["state"] == "running" else
                                                   f", took {took(j)}" if j["state"] in OVER and j.get("started") else ""))
     return "\n".join(lines)

@@ -568,16 +568,17 @@ class Assistant:
             log("reminder sent")
 
     def jobs_over(self):
-        """A job he ran with hq-job just ended: tell him, in her words, every fact kept."""
+        """Jobs he ran with hq-job ended: one text about all of them, in her words, every fact kept."""
         if not jobs.gpu_paused():
             self.store.put("resting_said", "")
         room = self.store.get("room")
         if not room or jobs.gpu_paused():
             return  # she can't find words without her model; the news waits for it to come back
-        for job in jobs.newly_over(self.store):
-            said = self.in_her_words(jobs.report(job), "a long job he ran on hq (hq-job) that just ended")
-            self.store.answer([], [b for b in said.split("\n") if b], "reminder", room)
-            log("job over:", job["state"])
+        over = jobs.newly_over(self.store)
+        if over:
+            said = self.in_her_words(jobs.report(over), "what he ran on hq (hq-job) just ended")
+            self.store.answer([], [" ".join(b.strip() for b in said.split("\n") if b.strip())], "reminder", room)  # one text, always
+            log("jobs over:", *[job["state"] for job in over])
 
     def deploys(self, now):
         """Merged code waiting to be installed: ask him once. And how an install he okayed went."""
