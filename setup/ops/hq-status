@@ -84,17 +84,20 @@ def health(container):
 
 
 def paused():
-    """The model is off on purpose: it was paused, and a job for the graphics card is still going or next in line.
+    """The model is off on purpose: it was paused, and a job is using the graphics card or about to start.
     Paused with no job left means it didn't come back, which is a problem (hq-gpu-guard keeps trying)."""
     try:
-        if json.loads(PAUSED.read_text())["paused"] is not True:
+        switch = json.loads(PAUSED.read_text())
+        if switch["paused"] is not True:
             return False
+        if 0 <= time.time() - switch["at"] < 120:
+            return True  # only just paused: the job has no process to look for yet
     except (OSError, ValueError, KeyError, TypeError):
         return False
     for p in JOBS.glob("*.json"):
         try:
             job = json.loads(p.read_text())
-            if job["gpu"] and job["state"] in ("waiting", "pausing chat", "running") and Path(f"/proc/{int(job['pid'])}").exists():
+            if job["gpu"] and job["state"] == "running" and Path(f"/proc/{int(job['pid'])}").exists():
                 return True
         except (OSError, ValueError, KeyError, TypeError):
             continue
