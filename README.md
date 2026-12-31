@@ -31,7 +31,8 @@ Satisfactory, 3 days for Minecraft).
 **Helpers that use Claude** (`setup/admin`, `setup/calendar`): a morning pass over my calendar, email and course
 due dates, run headless with a narrow tool allowlist. Every change it makes is recorded and can be undone.
 
-**Storage server** (`setup/vault/`): a second machine, vault, runs Jellyfin, photo backup (Immich) and the network drive.
+**Storage server** (`setup/vault/`): a second machine, vault, runs Jellyfin, photo backup (Immich), audiobooks
+(Audiobookshelf) and the network drive.
 Every night hq fetches its photos and files, keeping deleted ones for 90 days, and sends it a copy of hq's own backups.
 hq's logins there can't do anything else, and vault has no login on hq.
 

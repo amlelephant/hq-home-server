@@ -133,7 +133,8 @@ def ask_vault():
 def vault(data):
     if data is None:
         return row("Not answering", False)
-    for name, down in (("media", "Media down"), ("photos", "Photos down"), ("drive", "Drive down")):
+    for name, down in (("media", "Media down"), ("photos", "Photos down"), ("audiobooks", "Audiobooks down"),
+                       ("drive", "Drive down")):
         if data["services"].get(name) == "down":
             return row(down, False)
     if data["ssd"]["free"] / data["ssd"]["total"] < 0.10:

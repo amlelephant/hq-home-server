@@ -59,6 +59,7 @@ def there(**changes):
 check("vault up, photos not installed yet", s.vault(there()) == s.row("Up", True))
 check("vault off", s.vault(None) == s.row("Not answering", False) and s.vault_drives(None)["state"] == -1)
 check("media down", s.vault(there(services={"media": "down", "photos": "up"})) == s.row("Media down", False))
+check("audiobooks down", s.vault(there(services={"media": "up", "photos": "up", "audiobooks": "down"})) == s.row("Audiobooks down", False))
 check("network drive down", s.vault(there(services={"media": "up", "photos": "up", "drive": "down"})) == s.row("Drive down", False))
 check("system disk nearly full", s.vault(there(ssd={"free": 1, "total": 20}))["state"] == -1)
 check("drives healthy, hottest shown", s.vault_drives(there()) == s.row("Healthy, 37 °C", True))
