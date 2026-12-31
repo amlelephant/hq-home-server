@@ -10,6 +10,8 @@
         href: https://vault.{{HOMEPAGE_VAR_HQ_NET}}
     - Photos:
         href: https://vault.{{HOMEPAGE_VAR_HQ_NET}}:8443
+    - Audiobooks:
+        href: https://vault.{{HOMEPAGE_VAR_HQ_NET}}:8444
     - Satisfactory:
         description: "{{HOMEPAGE_VAR_HQ_IP}}, port 7777"
     - Minecraft:
