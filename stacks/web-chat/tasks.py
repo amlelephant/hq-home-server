@@ -385,8 +385,8 @@ def task_body(row, problem="", typed=None, now=None):
 
 
 NAV = (("hq", "http://hq/"), ("Tasks", "/tasks"), ("Fitness", "/fitness"), ("Chat", "/chat"))
-# opened less often, so they're in every page's ☰ menu instead. Media is Jellyfin on vault, the storage server
-MORE = (("Admin", "/tasks/admin"), ("Audiobooks", "/audiobooks"), ("Photos", "/photos"), ("Media", "https://vault." + os.environ.get("HQ_NAME", "hq.example.ts.net").split(".", 1)[-1]))
+# opened less often, so they're in every page's ☰ menu instead
+MORE = (("Admin", "/tasks/admin"), ("Audiobooks", "/audiobooks"), ("Photos", "/photos"), ("Media", "/watch"))
 
 
 MENU_ICON = ('<svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true"><path d="M1 1h16M1 7h16M1 13h16" '

@@ -404,7 +404,7 @@ def run_tasks():
     for name, p in (("tasks", t("/", token=GOOD)[2]), ("chat", ask("/", token=GOOD)[2])):
         bar, menu = p.split("<nav>")[1].split("</nav>")[0], p.split('<details class="menu">')[1].split("</details>")[0]
         check(f"admin and media are in the {name} menu, not the bar", "Admin" not in bar and "Media" not in bar
-              and 'href="/tasks/admin"' in menu and f'href="https://vault.{NAME.split(".", 1)[1]}"' in menu)
+              and 'href="/tasks/admin"' in menu and 'href="/watch"' in menu)
     check("admin page needs a login", "Proposed" not in t("/admin")[2])
     req = os.path.join(os.path.dirname(EXPORT), "..", "requests")
     check("run now refused from another site", t("/admin/run", "POST", {}, GOOD, "https://evil.example")[0] == 403)
@@ -569,6 +569,8 @@ def run_links():
     check("live.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "createTextNode" in js)
     js = (HERE / "books.js").read_text()
     check("books.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "outerHTML" not in js)
+    js = (HERE / "watch.js").read_text()
+    check("watch.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "outerHTML" not in js)
     js = (HERE / "photos.js").read_text()
     check("photos.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "outerHTML" not in js)
 
@@ -589,7 +591,7 @@ def run_theme():
     check("what he wrote is never changed", "my note about #fff and color-scheme:light" in night)
     day = web.page("<p>x</p>", dark=False)
     check("by day it's as before", "background:#fff;color:#111;color-scheme:light" in day)
-    every = web.CSS + web.tasklist.CSS + web.fitness.CSS + web.books.CSS + web.photos.CSS + web.LOG_CSS
+    every = web.CSS + web.tasklist.CSS + web.fitness.CSS + web.books.CSS + web.photos.CSS + web.watch.CSS + web.LOG_CSS
     missing = {c.lower() for c in web.COLOR.findall(every)} - set(web.DARK)
     check("every color on the site has a dark one", not missing)
 
@@ -872,8 +874,7 @@ def run_photos():
                                                       "/?album=../x", f"/month/2026-12?person=1", "/albums/x", "/zip/x", f"/about/{NONE}")))
     check("it can't change anything", all(raw(f"/{x}/{PIC}", "POST", "a=1")[0] == 404 for x in ("small", "original", "delete"))
           and {x[0] for x in immich["asked"]} == {"GET", "POST"} and {x[1] for x in immich["asked"] if x[0] == "POST"} == {"/api/search/smart", "/api/download/archive"})
-    for where, name in ((BOOKS, "books.js"), (PHOTOS, "photos.js")):
-        app = "audiobooks" if where == BOOKS else "photos"
+    for where, name, app in ((BOOKS, "books.js", "audiobooks"), (PHOTOS, "photos.js", "photos"), (WATCH, "watch.js", "watch")):
         got = [ask(x, where=where) for x in (f"/{name}", f"/{app}/{name}")]  # tailscale serve strips the first part
         check(f"{name} loads, with and without the page's name in front", all(code == 200 and "javascript" in head["Content-Type"]
               and body == (HERE / name).read_text() for code, head, body in got))
@@ -896,6 +897,144 @@ def run_photos():
 fake_shelf = ThreadingHTTPServer(("127.0.0.1", 0), FakeShelf)
 fake_shelf.daemon_threads = True
 threading.Thread(target=fake_shelf.serve_forever, daemon=True).start()
+FILM, OLD_FILM, SERIES, EP1, EP2, NOTHING = (x * 32 for x in "abcdef")
+WATCH_KEY = "0123456789abcdef0123456789abcdef"
+jelly = {"down": False, "keys": set(), "asked": [], "at": 0, "played": False}
+
+
+class FakeJellyfin(FakeShelf):
+    """Jellyfin, as much of it as the pages use."""
+    protocol_version = "HTTP/1.1"
+
+    def film(self, number, kind="Movie", box="mp4", video="h264", sound="aac", **more):
+        streams = [{"Type": "Subtitle", "Index": 0, "IsTextSubtitleStream": True, "Language": "eng", "LocalizedLanguage": "English " + EVIL},
+                   {"Type": "Subtitle", "Index": 3, "IsTextSubtitleStream": False, "Language": "fra"},
+                   {"Type": "Video", "Index": 1, "Codec": video, "BitDepth": 8}, {"Type": "Audio", "Index": 2, "Codec": sound}]
+        return {"Id": number, "Type": kind, "Name": f"Made up {number[0]} " + EVIL, "RunTimeTicks": 6000 * 10**7, "ProductionYear": 2001, "Overview": "Made up plot " + EVIL,
+                "Genres": ["Drama " + EVIL], "People": [{"Name": "Made up actor " + EVIL, "Role": "x", "Type": "Actor"}], "ImageTags": {"Primary": "abc"}, "BackdropImageTags": ["d"],
+                "UserData": {"PlaybackPositionTicks": jelly["at"] * 10**7 if number == FILM else 0, "Played": jelly["played"] and number == FILM},
+                "MediaSources": [{"Container": box, "Path": f"/media/movies/Made up {number[0]} é.{box}", "Size": 5_000_000_000, "MediaStreams": streams}], **more}
+
+    def episode(self, number, n):
+        return self.film(number, "Episode", SeriesId=SERIES, SeriesName="Made up show " + EVIL, ParentIndexNumber=n, IndexNumber=1)
+
+    def note(self, body=None):
+        jelly["keys"].add(self.headers.get("Authorization"))
+        jelly["asked"].append((self.command, self.path, body))
+        if jelly["down"]:
+            self.give({}, 500)
+        return not jelly["down"]
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        if self.note(json.loads(self.rfile.read(size)) if size else None):
+            self.give({})
+
+    do_DELETE = do_PATCH = do_PUT = do_POST
+
+    def do_GET(self):
+        if not self.note():
+            return
+        url = urlsplit(self.path)
+        path, ask = url.path, parse_qs(url.query)
+        if path == "/Items":
+            return self.give({"Items": [self.film(FILM), self.film(OLD_FILM, box="mkv", video="mpeg2video", sound="ac3"), self.film(SERIES, "Series")]})
+        if path == "/UserItems/Resume":
+            return self.give({"Items": [self.film(FILM)] if jelly["at"] else []})
+        if path == "/Shows/NextUp":
+            return self.give({"Items": [self.episode(EP2, 2)]})
+        if path == f"/Shows/{SERIES}/Episodes":
+            return self.give({"Items": [self.episode(EP1, 1), self.episode(EP2, 2)]})
+        found = {FILM: lambda: self.film(FILM), OLD_FILM: lambda: self.film(OLD_FILM, box="mkv", video="mpeg2video", sound="ac3"), SERIES: lambda: self.film(SERIES, "Series"),
+                 EP1: lambda: self.episode(EP1, 1), EP2: lambda: self.episode(EP2, 2), NOTHING: lambda: {"Id": NOTHING, "Type": "Folder"}}
+        if path[7:] in found:
+            return self.give(found[path[7:]]())
+        if path in (f"/Items/{FILM}/Images/Primary", f"/Items/{FILM}/Images/Backdrop"):
+            return self.give(b"made up " + path[-8:].encode(), kind="image/webp")
+        if path == f"/Videos/{FILM}/{FILM}/Subtitles/0/Stream.vtt":
+            return self.give(b"WEBVTT made up", kind="text/vtt; charset=utf-8")
+        if path == f"/Videos/{OLD_FILM}/stream":
+            return self.give(b"<script>", kind="text/html")
+        if path in (f"/Videos/{FILM}/stream", f"/Items/{FILM}/Download"):
+            part = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range") or "")
+            if not part:
+                return self.give(SOUND, kind="video/mp4")
+            a, b = int(part[1]), int(part[2])
+            return self.give(SOUND[a:b + 1], 206, "video/mp4", [("Content-Range", f"bytes {a}-{b}/{len(SOUND)}")])
+        self.give({}, 404)
+
+
+def run_watch():
+    tokens[GOOD] = AIDEN
+    w = lambda path, *a, **k: ask(path, *a, where=WATCH, **k)
+
+    def raw(path, method="GET", body=None, token=GOOD, origin=ORIGIN, headers=()):
+        conn = Local(WATCH)
+        conn.request(method, path, body, {**({"Cookie": f"__Host-hq={token}"} if token else {}), **({"Origin": origin} if origin else {}), **dict(headers)})
+        reply = conn.getresponse()
+        return reply.status, reply.headers, reply.read()
+    check("watch socket is private", os.stat(WATCH).st_mode & 0o777 == 0o600)
+    for path in ("/", "/watch", f"/title/{FILM}", f"/download/{FILM}"):
+        code, _, page = w(path)
+        check(f"watch {path[:9]} asks for a login", code == 200 and 'action="/watch/login"' in page and "Made up" not in page)
+    check("watch refuses another account", "Made up" not in w("/", token="otherstoken")[2])
+    for path in (f"/state/{FILM}", f"/video/{FILM}", f"/poster/{FILM}", f"/wide/{FILM}", f"/still/{FILM}", f"/words/{FILM}/0"):
+        check(f"{path[:7]} needs a login", raw(path, token=None)[0] == 401 and raw(path, token="otherstoken")[0] == 401)
+    check("nothing was asked of Jellyfin without a login", not jelly["asked"])
+    for path in ("/", f"/title/{FILM}", f"/title/{SERIES}", f"/title/{EP2}"):
+        code, head, page = w(path, token=GOOD)
+        tags = Tags(page)
+        check(f"{path[:8]} page, and names can't become tags", code == 200 and tags.found.count("script") == 1 and "alert(1)</script>" not in page
+              and not any(n.startswith("on") for n, _ in tags.attrs) and "media-src 'self'" in head["Content-Security-Policy"])
+    page = w("/", token=GOOD)[2]
+    check("the next episode is offered", "Continue watching" in page and "S2 E1 · 1 hr 40 min" in page and page.count('class="shelf"') == 2)
+    jelly["at"] = 1500
+    page = w("/", token=GOOD)[2]
+    check("a half-watched movie comes first", page.index("1 hr 15 min left") < page.index("S2 E1 ·"))
+    page = w(f"/title/{FILM}", token=GOOD)[2]
+    check("movie page: carries on, and says what the file is", f'data-play="{FILM}" data-at="1500" data-kind="video/mp4; codecs=&quot;avc1.640028, mp4a.40.2&quot;"' in page
+          and "Continue, 1 hr 15 min left" in page and "Start over" in page and "Download (5000.0 MB)" not in page and "5.0 GB" in page)
+    check("a file browsers can't play says so", f'data-play="{OLD_FILM}" data-at="0" data-kind=""' in w(f"/title/{OLD_FILM}", token=GOOD)[2])
+    check("an episode opens its show at its season", 'aria-current=true>Season 2' in w(f"/title/{EP2}", token=GOOD)[2] and 'aria-current=true>Season 1' in w(f"/title/{SERIES}", token=GOOD)[2]
+          and 'aria-current=true>Season 2' in w(f"/title/{SERIES}?season=2", token=GOOD)[2])
+    code, _, data = raw(f"/state/{EP1}")
+    state = json.loads(data)
+    check("the player gets the name, length, subtitles as text only, and what's next", code == 200 and state["length"] == 6000 and [x["index"] for x in state["words"]] == [0]
+          and state["next"]["id"] == EP2 and state["sub"].startswith("S1 E1") and json.loads(raw(f"/state/{EP2}")[2])["next"] is None and json.loads(raw(f"/state/{FILM}")[2])["next"] is None)
+    check("poster and wide picture", raw(f"/poster/{FILM}?v=1")[2] == b"made up /Primary" and raw(f"/wide/{FILM}")[2] == b"made up Backdrop")
+    code, head, data = raw(f"/video/{FILM}", headers={"Range": "bytes=100-299"})
+    check("a piece of a movie", code == 206 and data == SOUND[100:300] and head["Content-Range"] == f"bytes 100-299/{len(SOUND)}")
+    check("only video comes through as video", raw(f"/video/{OLD_FILM}")[0] == 404)
+    check("subtitles", raw(f"/words/{FILM}/0")[2] == b"WEBVTT made up" and raw(f"/words/{FILM}/9")[0] == 404)
+    code, head, data = raw(f"/download/{FILM}")
+    check("download, under the file's own name", code == 200 and data == SOUND and unquote(head["Content-Disposition"]) == "attachment; filename*=UTF-8''Made up a é.mp4")
+    check("odd paths", all(raw(x)[0] == 404 for x in ("/nope", "/title/1", f"/title/{FILM}/x", f"/words/{FILM}", f"/words/{FILM}/x", f"/video/{FILM}/../x", f"/title/{NOTHING}", f"/state/{'9' * 32}")))
+    writes = lambda: [x for x in jelly["asked"] if x[0] != "GET"]
+    place = lambda body, **k: raw("/place", "POST", json.dumps(body), headers={"Content-Type": "application/json"}, **k)[0]
+    check("looking changes nothing", not writes())
+    check("saving a place needs a login and this page", place({"id": FILM, "at": 50}, token=None) == 401 and place({"id": FILM, "at": 50}, origin="https://evil.example") == 403 and not writes())
+    check("place saved", place({"id": FILM, "at": 50.5}) == 204 and writes()[-1][:2] == ("POST", f"/UserItems/{FILM}/UserData") and writes()[-1][2]["PlaybackPositionTicks"] == 505000000
+          and "Played" not in writes()[-1][2])
+    check("a few seconds in doesn't count as started", place({"id": FILM, "at": 5}) == 204 and writes()[-1][2]["PlaybackPositionTicks"] == 0)
+    check("finished", place({"id": FILM, "at": 5900, "finished": True}) == 204 and writes()[-1] == ("POST", f"/UserPlayedItems/{FILM}", None))
+    count = len(writes())
+    check("odd places refused", all(place(x) == 400 for x in ({"id": FILM, "at": -1}, {"id": FILM, "at": float("nan")}, {"id": "../me", "at": 1}, {"at": 1}, [], "x")) and len(writes()) == count)
+    code, head, _ = w("/watched", "POST", {"id": FILM, "value": "0"}, GOOD)
+    check("mark not watched", code == 303 and head["Location"] == f"/watch/title/{FILM}" and writes()[-1][:2] == ("DELETE", f"/UserPlayedItems/{FILM}"))
+    check("an episode goes back to its season", w("/watched", "POST", {"id": EP2, "value": "1"}, GOOD)[1]["Location"] == f"/watch/title/{EP2}?season=2")
+    check("only the place and watched are ever changed", {x[1].split("/")[1] for x in writes()} == {"UserItems", "UserPlayedItems"})
+    check("the login never reaches the browser", jelly["keys"] == {f'MediaBrowser Token="{WATCH_KEY}"'} and WATCH_KEY not in w("/", token=GOOD)[2])
+    jelly["down"] = True
+    code, _, page = w("/", token=GOOD)
+    check("vault off: says so, and the player knows", code == 503 and "reach the movies and shows on vault" in page and place({"id": FILM, "at": 50}) == 503)
+    jelly["down"] = False
+    code, head, _ = w("/logout", "POST", token=GOOD)
+    check("watch signs out", code == 303 and head["Location"] == "/watch" and GOOD not in tokens and raw(f"/video/{FILM}")[0] == 401)
+
+
+fake_jellyfin = ThreadingHTTPServer(("127.0.0.1", 0), FakeJellyfin)
+fake_jellyfin.daemon_threads = True
+threading.Thread(target=fake_jellyfin.serve_forever, daemon=True).start()
 fake_immich = ThreadingHTTPServer(("127.0.0.1", 0), FakeImmich)
 fake_immich.daemon_threads = True
 threading.Thread(target=fake_immich.serve_forever, daemon=True).start()
@@ -917,7 +1056,11 @@ with tempfile.TemporaryDirectory() as folder:
            "WEB_BOOKS_SOCKET": os.path.join(folder, "books.sock"), "WEB_BOOKS_URL": f"http://127.0.0.1:{fake_shelf.server_port}",
            "WEB_BOOKS_KEY": os.path.join(folder, "books-key"),
            "WEB_PHOTOS_SOCKET": os.path.join(folder, "photos.sock"), "WEB_PHOTOS_URL": f"http://127.0.0.1:{fake_immich.server_port}",
-           "WEB_PHOTOS_KEY": os.path.join(folder, "photos-key")}
+           "WEB_PHOTOS_KEY": os.path.join(folder, "photos-key"),
+           "WEB_WATCH_SOCKET": os.path.join(folder, "watch.sock"), "WEB_WATCH_URL": f"http://127.0.0.1:{fake_jellyfin.server_port}",
+           "WEB_WATCH_KEY": os.path.join(folder, "watch-key")}
+    WATCH = env["WEB_WATCH_SOCKET"]
+    Path(env["WEB_WATCH_KEY"]).write_text(WATCH_KEY + "\n")
     PHOTOS = env["WEB_PHOTOS_SOCKET"]
     Path(env["WEB_PHOTOS_KEY"]).write_text(PHOTOS_KEY + "\n")
     BOOKS = env["WEB_BOOKS_SOCKET"]
@@ -947,6 +1090,7 @@ with tempfile.TemporaryDirectory() as folder:
         run_fitness()
         run_books()
         run_photos()
+        run_watch()
         run_memory()
         run_self()
         run_quick()
@@ -964,7 +1108,7 @@ with tempfile.TemporaryDirectory() as folder:
     finally:
         server.terminate()
         output = server.communicate(timeout=10)[0].decode()
-    check("logs hold no text", not any(w in output for w in ("made up", "Made up", BOOKS_KEY, PHOTOS_KEY, "typo", GOOD, "keep", "Poster", "script", "150")))
+    check("logs hold no text", not any(w in output for w in ("made up", "Made up", BOOKS_KEY, PHOTOS_KEY, WATCH_KEY, "typo", GOOD, "keep", "Poster", "script", "150")))
     if output.strip():
         print("server said:", output[:2000])
 print(f"{passed} passed, {len(failed)} failed")
