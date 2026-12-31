@@ -1,4 +1,4 @@
-# Web pages: the assistant, tasks, fitness, audiobooks and photos
+# Web pages: the assistant, tasks, fitness, audiobooks, photos and media
 
 `sudo bash /srv/hq/stacks/web-chat/install.sh` installs or updates it. Re-run it after editing `server.py`.
 
@@ -18,5 +18,9 @@ The chat stores nothing and logs no text. Deleting a text is done in Element.
 - Photos: `photos.py` (pages) and `photos.js` (grid, full-screen view, downloads) over Immich on vault. It only looks and downloads:
   `install.sh` refuses a key that could add, change or delete anything. The key is in `/etc/hq/photos-key`; to change it, delete
   that file and re-run `install.sh`. A download is always the original file, and several come as one zip.
-- `vault.py` is the connection to vault that both use.
+- Media: `watch.py` (pages) and `watch.js` (player) over Jellyfin on vault, which keeps the library and the place in each movie.
+  It uses an ordinary Jellyfin account; `install.sh` asks for its name and password once, keeps only the login Jellyfin gives back
+  (`/etc/hq/watch-key`), and refuses an administrator. Sign in to the TV app with the same account to share the place. Browsers play
+  H.264 in MP4; anything they can't play gets an "Open in Jellyfin" button.
+- `vault.py` is the connection to vault that these three use.
 - Sign out everywhere: Element's device list shows each browser as "hq website".

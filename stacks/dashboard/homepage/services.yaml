@@ -7,7 +7,7 @@
     - Chat:
         href: https://{{HOMEPAGE_VAR_HQ_NAME}}/chat
     - Media:
-        href: https://vault.{{HOMEPAGE_VAR_HQ_NET}}
+        href: https://{{HOMEPAGE_VAR_HQ_NAME}}/watch
     - Photos:
         href: https://{{HOMEPAGE_VAR_HQ_NAME}}/photos
     - Audiobooks:

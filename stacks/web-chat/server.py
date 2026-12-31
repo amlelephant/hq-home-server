@@ -27,6 +27,7 @@ import tasks as tasklist  # noqa: E402
 import books  # noqa: E402
 import photos  # noqa: E402
 import vault  # noqa: E402
+import watch  # noqa: E402
 import fitness  # noqa: E402
 
 NAME = os.environ.get("HQ_NAME", "hq.example.ts.net")  # hq's Tailscale name: the service file sets it at install
@@ -47,10 +48,12 @@ ADMIN_REQUESTS = os.environ.get("WEB_ADMIN_REQUESTS", "/srv/hq/shared/requests")
 FITNESS_SOCKET = os.environ.get("WEB_FITNESS_SOCKET", "/run/hq-web-chat/fitness.sock")
 BOOKS_SOCKET = os.environ.get("WEB_BOOKS_SOCKET", "/run/hq-web-chat/books.sock")
 PHOTOS_SOCKET = os.environ.get("WEB_PHOTOS_SOCKET", "/run/hq-web-chat/photos.sock")
-# the keys to Audiobookshelf and Immich on vault: files only root can read, handed over by systemd (install.sh asks once)
+WATCH_SOCKET = os.environ.get("WEB_WATCH_SOCKET", "/run/hq-web-chat/watch.sock")
+# the keys to Audiobookshelf, Immich and Jellyfin on vault: files only root can read, handed over by systemd (install.sh asks once)
 KEYS = os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent")
 BOOKS_KEY = os.environ.get("WEB_BOOKS_KEY", os.path.join(KEYS, "audiobooks-key"))
 PHOTOS_KEY = os.environ.get("WEB_PHOTOS_KEY", os.path.join(KEYS, "photos-key"))
+WATCH_KEY = os.environ.get("WEB_WATCH_KEY", os.path.join(KEYS, "watch-key"))
 FITNESS_DB = os.environ.get("WEB_FITNESS_DB", "/srv/hq/private/web/fitness.db")
 WORKOUTS_OUT = os.environ.get("WEB_WORKOUTS_OUT", "/srv/hq/shared/workouts/out")
 PROGRAM_EXPORT = os.environ.get("WEB_PROGRAM_EXPORT", "/srv/hq/shared/fitness/program.json")
@@ -225,7 +228,7 @@ ICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.js"), "rb") as f:
     LIVE_JS = f.read()
 SCRIPTS = {}
-for script in ("books.js", "photos.js"):
+for script in ("books.js", "photos.js", "watch.js"):
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), script), "rb") as f:
         SCRIPTS[script] = f.read()
 RECENT = 15 * 60  # a fresh visit or reload of the chat shows the last 15 minutes
@@ -267,7 +270,7 @@ def page(body, css="", head="", dark=None):
 
 def login_page(problem="", app="chat"):
     return page(
-        f'<main><h1>{ {"tasks": "Tasks", "fitness": "Fitness", "audiobooks": "Audiobooks", "photos": "Photos"}.get(app, "Chat") }</h1><form method="post" action="/{app}/login">'
+        f'<main><h1>{ {"tasks": "Tasks", "fitness": "Fitness", "audiobooks": "Audiobooks", "photos": "Photos", "watch": "Media"}.get(app, "Chat") }</h1><form method="post" action="/{app}/login">'
         '<input type="text" name="username" value="aiden" autocomplete="username" readonly hidden>'
         '<input type="password" name="password" aria-label="Password" placeholder="Password" '
         'autocomplete="current-password" required autofocus>'
@@ -1173,6 +1176,23 @@ class VaultHandler(Handler):
         return None
 
 
+    def read_place(self, sent, playing, item):
+        """(id, seconds, finished) from a player, which sends it every so often, or from a page's mark-as-finished button."""
+        try:
+            if playing:
+                form = json.loads(sent)
+                got = str(form["id"]), float(form["at"]), form.get("finished") is True
+            else:
+                form = {k: v[0] for k, v in parse_qs(sent).items()}
+                got = form["id"], 0.0, form.get("value") == "1"
+            if item.fullmatch(got[0]) and 0 <= got[1] < 1e7:
+                return got
+        except (ValueError, KeyError, TypeError):
+            pass
+        self.show(page("Refused"), 400)
+        return None
+
+
 class BooksHandler(VaultHandler):
     app, name, css = "audiobooks", "audiobooks", books.CSS
     wrap, trouble = staticmethod(books.player), staticmethod(books.trouble_body)
@@ -1207,17 +1227,10 @@ class BooksHandler(VaultHandler):
         quiet = path == "/place"
         if not self.signed_in(quiet):
             return
-        try:
-            if quiet:  # from the player, every 15 seconds and on pause
-                form = json.loads(sent)
-                number, at, finished = str(form["id"]), float(form["at"]), form.get("finished") is True
-            else:
-                form = {k: v[0] for k, v in parse_qs(sent).items()}
-                number, at, finished = form["id"], 0.0, form.get("value") == "1"
-            if not vault.ITEM.fullmatch(number) or not 0 <= at < 1e7:
-                raise ValueError
-        except (ValueError, KeyError, TypeError):
-            return self.show(page("Refused"), 400)
+        got = self.read_place(sent, quiet, vault.ITEM)
+        if got is None:
+            return
+        number, at, finished = got
 
         def save():
             self.store.save(number, at, finished)
@@ -1289,6 +1302,66 @@ class PhotosHandler(VaultHandler):
         self.from_vault(lambda: self.zip(ids, "photos", datetime.now(HOME_ZONE)))
 
 
+class WatchHandler(VaultHandler):
+    """Movies and shows."""
+    app, name, css = "watch", "movies and shows", watch.CSS
+    wrap, trouble = staticmethod(watch.player), staticmethod(watch.trouble_body)
+    PICTURES = {"poster": "/Items/{}/Images/Primary?fillWidth=480&quality=88", "wide": "/Items/{}/Images/Backdrop?fillWidth=900&quality=85",
+                "still": "/Items/{}/Images/Primary?fillWidth=600&quality=85"}
+
+    def do_GET(self):
+        path = self.route_path()
+        if path == "/watch.js":
+            return self.script("watch.js")
+        what, _, rest = path[1:].partition("/")
+        number, _, words = rest.partition("/")
+        if path != "/" and not (what in ("title", "state", "video", "download", "words", *self.PICTURES) and watch.ITEM.fullmatch(number)
+                                and (re.fullmatch(r"\d{1,3}", words) if what == "words" else not words)):
+            return self.show(page("Not found"), 404)
+        season = parse_qs(urlsplit(self.path).query).get("season", [""])[0]
+        season = int(season) if re.fullmatch(r"[0-9]{1,4}", season) else None
+        quiet = what in ("state", "video", "words", *self.PICTURES)
+        if not self.signed_in(quiet):
+            return
+
+        def download():
+            self.pass_on(f"/Items/{number}/Download", "", 0, name=self.store.title(number)["file"] or "video")
+
+        if what in self.PICTURES:
+            return self.from_vault(lambda: self.pass_on(self.PICTURES[what].format(number), "image/", 7 * 86400), True)
+        self.from_vault({
+            "": lambda: self.body(watch.home_body(self.store)), "title": lambda: self.body(watch.title_body(self.store, number, season)),
+            "state": lambda: self.data(self.store.state(number)), "download": download,
+            "video": lambda: self.pass_on(f"/Videos/{number}/stream?static=true&mediaSourceId={number}", "video/", 3600),
+            "words": lambda: self.pass_on(f"/Videos/{number}/{number}/Subtitles/{words}/Stream.vtt", "text/vtt", 3600)}[what], quiet)
+
+    def do_POST(self):
+        path = self.route_path()
+        if path in ("/login", "/logout"):
+            return Handler.do_POST(self)
+        sent = self.sent(4096)
+        if sent is None:
+            return
+        if path not in ("/place", "/watched"):
+            return self.show(page("Not found"), 404)
+        quiet = path == "/place"
+        if not self.signed_in(quiet):
+            return
+        got = self.read_place(sent, quiet, watch.ITEM)
+        if got is None:
+            return
+        number, at, finished = got
+
+        def save():
+            if quiet:
+                self.store.save(number, at, finished)
+                return self.top(204)
+            self.store.watched(number, finished)
+            season = self.store.title(number)
+            self.go(f"/watch/title/{number}" + (f"?season={season['season']}" if season["series"] else ""))
+        self.from_vault(save, quiet)
+
+
 def open_store(path, make, url):
     try:
         with open(path, encoding="ascii") as f:
@@ -1332,7 +1405,8 @@ if __name__ == "__main__":
     FitnessHandler.store = fitness.Fitness(FITNESS_DB)
     BooksHandler.store = open_store(BOOKS_KEY, books.Shelf, books.MANAGE)
     PhotosHandler.store = open_store(PHOTOS_KEY, photos.Photos, photos.MANAGE)
-    for where, handler in ((BOOKS_SOCKET, BooksHandler), (PHOTOS_SOCKET, PhotosHandler)):
+    WatchHandler.store = open_store(WATCH_KEY, watch.Watch, watch.MANAGE)
+    for where, handler in ((BOOKS_SOCKET, BooksHandler), (PHOTOS_SOCKET, PhotosHandler), (WATCH_SOCKET, WatchHandler)):
         threading.Thread(target=listen(where, handler).serve_forever, daemon=True).start()
 
     def take_in():
