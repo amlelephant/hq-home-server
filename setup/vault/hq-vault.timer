@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly copies between hq and vault
+
+[Timer]
+# hq's own backup starts at 3:30; the service also waits for it if it's still going
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

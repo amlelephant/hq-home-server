@@ -8,7 +8,7 @@ pages, the home page, backups, and helper jobs. This repo is public. The live co
 - `face/`: the assistant, a chat bot (Python, stdlib only). Runs in a container from `stacks/chat`.
 - `stacks/<name>/`: Docker Compose services (chat, web-chat, dashboard, satisfactory, minecraft, drive), each with an `install.sh`.
   `stacks/games/` is what both game servers share: the on/off switch and turning off when nobody's on.
-- `setup/<name>/`: host jobs and helpers (admin pass, calendar, fitness, meals, look, jobs, ops/backups, github).
+- `setup/<name>/`: host jobs and helpers (admin pass, calendar, fitness, meals, look, jobs, ops/backups, vault, github).
 - `lab/`: the project lab (`lab` command): project clones, data sync, long training jobs.
 
 ## How code becomes live
@@ -31,6 +31,7 @@ pages, the home page, backups, and helper jobs. This repo is public. The live co
     cd stacks/games && python3 test_games.py
     cd stacks/drive && python3 test_drive.py
     cd setup/ops && python3 test_status.py
+    cd setup/vault && python3 test_vault.py               # needs rsync
 
 Run the tests for what you changed. Each prints its checks and exits non-zero on a failure.
 

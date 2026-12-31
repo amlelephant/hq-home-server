@@ -1,0 +1,12 @@
+[Unit]
+Description=Copy photos and files from vault, and hq's backups to vault
+After=network-online.target tailscaled.service local-fs.target hq-backup.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hq-vault
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=10h

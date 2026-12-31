@@ -1,5 +1,5 @@
 """Tests for hq-status with made-up numbers.  python3 test_status.py"""
-import importlib.machinery, importlib.util, json, sys, tempfile, time
+import importlib.machinery, importlib.util, json, os, sys, tempfile, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -16,7 +16,13 @@ def check(name, ok):
 
 
 tmp = Path(tempfile.mkdtemp())
-s.PAUSED, s.COPIES = tmp / "gpu.json", tmp / "copies"
+s.PAUSED, s.COPIES, s.JOBS = tmp / "gpu.json", tmp / "copies", tmp / "jobs"
+s.JOBS.mkdir()
+
+
+def job(state, pid=os.getpid(), gpu=True):
+    (s.JOBS / "a.json").write_text(json.dumps({"gpu": gpu, "state": state, "pid": pid}))
+
 
 # the assistant
 state = {"chat-model-1": "healthy", "chat-bot-1": "healthy"}
@@ -25,6 +31,16 @@ check("up", s.chat() == s.row("Up", True))
 state["chat-model-1"] = ""
 check("model down", s.chat() == s.row("Model down", False))
 s.PAUSED.write_text('{"paused": true, "at": 1}')
+check("paused with no job: it didn't come back", s.chat() == s.row("Model down", False))
+job("done")
+check("paused after the job ended: it didn't come back", s.chat() == s.row("Model down", False))
+job("running", pid=2**22 + 1)
+check("paused by a job that died", s.chat() == s.row("Model down", False))
+job("running", gpu=False)
+check("a job that doesn't use the graphics card doesn't count", s.chat() == s.row("Model down", False))
+job("waiting")
+check("the next job in line counts", s.chat() == s.row("Paused for training", True))
+job("running")
 check("paused for training isn't a problem", s.chat() == s.row("Paused for training", True))
 state["chat-bot-1"] = ""
 check("bot down still shows while paused", s.chat() == s.row("Bot down", False))
@@ -41,6 +57,7 @@ def there(**changes):
 check("vault up, photos not installed yet", s.vault(there()) == s.row("Up", True))
 check("vault off", s.vault(None) == s.row("Not answering", False) and s.vault_drives(None)["state"] == -1)
 check("media down", s.vault(there(services={"media": "down", "photos": "up"})) == s.row("Media down", False))
+check("network drive down", s.vault(there(services={"media": "up", "photos": "up", "drive": "down"})) == s.row("Drive down", False))
 check("system disk nearly full", s.vault(there(ssd={"free": 1, "total": 20}))["state"] == -1)
 check("drives healthy, hottest shown", s.vault_drives(there()) == s.row("Healthy, 37 °C", True))
 check("testing", s.vault_drives(there(drives=[{"ok": True, "temp": 40, "testing": True}])) == s.row("Testing, 40 °C", True))

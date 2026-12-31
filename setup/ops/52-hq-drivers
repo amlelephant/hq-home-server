@@ -1,0 +1,10 @@
+// Installed by setup/ops/install.sh. The kernel and the graphics driver only work as a matching pair, and a new one only
+// works after a restart: updated on its own, it takes the graphics card away from the assistant and training until then.
+// So these wait for a person: sudo apt update && sudo apt full-upgrade && sudo reboot   (about once a month)
+// Every other security update still installs by itself.
+Unattended-Upgrade::Package-Blacklist {
+  "linux-";
+  "nvidia-";
+  "libnvidia-";
+  "xserver-xorg-video-nvidia";
+};
