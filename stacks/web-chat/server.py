@@ -579,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_path(self):
         path = urlsplit(self.path).path
-        if path.startswith("/" + self.app):  # in case the proxy didn't strip it
+        if (path + "/").startswith(f"/{self.app}/"):  # in case the proxy didn't strip it. Whole word only: /photos.js is a file
             path = path[len(self.app) + 1:]
         return "/" + path.strip("/")
 

@@ -135,6 +135,9 @@ tailscale serve --bg --https=443 --set-path=/fitness "unix:$FITNESS_SOCK" >/dev/
 tailscale serve --bg --https=443 --set-path=/audiobooks "unix:$BOOKS_SOCK" >/dev/null || undo "tailscale serve refused /audiobooks"
 tailscale serve --bg --https=443 --set-path=/photos "unix:$PHOTOS_SOCK" >/dev/null || undo "tailscale serve refused /photos"
 sleep 1
+for f in audiobooks/books.js photos/photos.js; do
+  curl -fs -m 15 "$URL/$f" | cmp -s - "$SRC/${f#*/}" || undo "the script $f doesn't load"
+done
 html=$(curl -fs -m 15 "$URL/chat") || undo "the page doesn't answer"
 case $html in *'action="/chat/login"'*) ;; *) undo "wrong page at /chat" ;; esac
 code=$(curl -s -m 15 -o /dev/null -w '%{http_code}' "$URL/chat/log" || true)

@@ -872,6 +872,11 @@ def run_photos():
                                                       "/?album=../x", f"/month/2026-12?person=1", "/albums/x", "/zip/x", f"/about/{NONE}")))
     check("it can't change anything", all(raw(f"/{x}/{PIC}", "POST", "a=1")[0] == 404 for x in ("small", "original", "delete"))
           and {x[0] for x in immich["asked"]} == {"GET", "POST"} and {x[1] for x in immich["asked"] if x[0] == "POST"} == {"/api/search/smart", "/api/download/archive"})
+    for where, name in ((BOOKS, "books.js"), (PHOTOS, "photos.js")):
+        app = "audiobooks" if where == BOOKS else "photos"
+        got = [ask(x, where=where) for x in (f"/{name}", f"/{app}/{name}")]  # tailscale serve strips the first part
+        check(f"{name} loads, with and without the page's name in front", all(code == 200 and "javascript" in head["Content-Type"]
+              and body == (HERE / name).read_text() for code, head, body in got))
     check("the key never reaches the browser", immich["keys"] == {PHOTOS_KEY} and PHOTOS_KEY not in page and PHOTOS_KEY.encode() not in raw("/photos.js")[2])
     before, done = immich["connections"], []
     crowd = [threading.Thread(target=lambda: done.append(raw(f"/small/{PIC}")[0])) for _ in range(120)]
