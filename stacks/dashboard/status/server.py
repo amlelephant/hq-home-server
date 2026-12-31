@@ -7,7 +7,8 @@ import json, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 FILE = "/data/status.json"
-ROWS = ("chat", "backup", "ssd", "media", "memory", "cpu", "gpu")
+ROWS = ("chat", "backup", "ssd", "media", "memory", "cpu", "gpu",
+        "vault", "vault_drives", "vault_media", "vault_photos", "copies")
 
 
 def read():

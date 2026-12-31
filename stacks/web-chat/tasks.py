@@ -384,7 +384,9 @@ def task_body(row, problem="", typed=None, now=None):
             f'<button class="remove">Remove</button></form></div></main>')
 
 
-NAV = (("hq", "http://hq/"), ("Tasks", "/tasks"), ("Admin", "/tasks/admin"), ("Fitness", "/fitness"), ("Chat", "/chat"))
+NAV = (("hq", "http://hq/"), ("Tasks", "/tasks"), ("Fitness", "/fitness"), ("Chat", "/chat"))
+# opened less often, so they're in every page's ☰ menu instead. Media is Jellyfin on vault, the storage server
+MORE = (("Admin", "/tasks/admin"), ("Media", "https://vault." + os.environ.get("HQ_NAME", "hq.example.ts.net").split(".", 1)[-1]))
 
 
 MENU_ICON = ('<svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true"><path d="M1 1h16M1 7h16M1 13h16" '
@@ -392,11 +394,11 @@ MENU_ICON = ('<svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true"
 
 
 def nav(title, current, logout="/tasks/logout", menu=(), here="", extra=""):
-    """The same header on every page: its name, the apps (hq, Tasks, Admin, Fitness, the assistant), and a ☰ menu holding
-    the app's other pages and Sign out. menu: [(name, href)]; here: the name of the page shown. extra: more HTML
+    """The same header on every page: its name, the apps (hq, Tasks, Fitness, the assistant), and a ☰ menu holding
+    the app's other pages, Admin, Media and Sign out. menu: [(name, href)]; here: the name of the page shown. extra: more HTML
     for the menu, like a button. No script: the menu is a plain <details>."""
     links = "".join(f'<a href="{href}"{" aria-current=page" if name == current else ""}>{name}</a>' for name, href in NAV)
-    items = "".join(f'<a href="{h}"{" aria-current=page" if n == here else ""}>{n}</a>' for n, h in menu)
+    items = "".join(f'<a href="{h}"{" aria-current=page" if n == here else ""}>{n}</a>' for n, h in (*menu, *MORE))
     return (f'<header><h1>{html.escape(title)}</h1><nav>{links}</nav>'
             f'<details class="menu"><summary aria-label="Menu">{MENU_ICON}</summary><div>{items}{extra}'
             f'<form method="post" action="{logout}"><button>Sign out</button></form></div></details></header>')
@@ -493,7 +495,7 @@ def admin_body(folder, requests=""):
     except OSError:
         names = []
     running = os.path.exists(os.path.join(folder, ".running")) or os.path.exists(os.path.join(requests, "run"))
-    out = ["<main>", nav("Admin", "Admin", extra="" if running else
+    out = ["<main>", nav("Admin", "Admin", here="Admin", extra="" if running else
                          '<form method="post" action="/tasks/admin/run"><button>Run now</button></form>'),
            '<p class="hint">Running now. Refresh in a couple of minutes.</p>' if running else ""]
     if not names:

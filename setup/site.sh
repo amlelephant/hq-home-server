@@ -3,7 +3,7 @@
 #   hq_site                    sets HQ_IP (e.g. 100.x.y.z) and HQ_NAME (e.g. hq.something.ts.net), or stops;
 #                              also BOT_NAME and BOT_USER, the assistant's name and Matrix account (face/identity.json)
 #   hq_render SRC DEST MODE    copies SRC to DEST (root-owned), filling in @HQ_IP@, @HQ_NAME@, @BOT_NAME@, @BOT_USER@
-#   hq_env DIR                 writes DIR/.env, which docker compose reads for ${HQ_IP}, ${HQ_NAME}, ${BOT_NAME}, ${BOT_USER}
+#   hq_env DIR                 writes DIR/.env, which docker compose reads for ${HQ_IP}, ${HQ_NAME}, ${HQ_NET}, ${BOT_NAME}, ${BOT_USER}
 
 hq_site() {
   HQ_IP=$(tailscale ip -4 2>/dev/null | head -1)
@@ -35,8 +35,8 @@ hq_render() {
 hq_env() {
   local dir=$1 tmp
   tmp=$(mktemp "$dir/.env.XXXXXX")  # a fresh file, never one someone left there
-  printf '# written by the installer (Tailscale, face/identity.json); not in git\nHQ_IP=%s\nHQ_NAME=%s\nBOT_NAME=%s\nBOT_USER=%s\n' \
-    "$HQ_IP" "$HQ_NAME" "$BOT_NAME" "$BOT_USER" > "$tmp"
+  printf '# written by the installer (Tailscale, face/identity.json); not in git\nHQ_IP=%s\nHQ_NAME=%s\nHQ_NET=%s\nBOT_NAME=%s\nBOT_USER=%s\n' \
+    "$HQ_IP" "$HQ_NAME" "${HQ_NAME#*.}" "$BOT_NAME" "$BOT_USER" > "$tmp"
   chown root:root "$tmp"; chmod 644 "$tmp"
   mv -f "$tmp" "$dir/.env"
 }

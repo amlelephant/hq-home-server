@@ -30,6 +30,7 @@ pages, the home page, backups, and helper jobs. This repo is public. The live co
     cd setup/<area> && python3 test_<name>.py              # admin, calendar, fitness, look, meals
     cd stacks/games && python3 test_games.py
     cd stacks/drive && python3 test_drive.py
+    cd setup/ops && python3 test_status.py
 
 Run the tests for what you changed. Each prints its checks and exits non-zero on a failure.
 

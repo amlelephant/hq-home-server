@@ -16,6 +16,7 @@ services:
       HOMEPAGE_ALLOWED_HOSTS: "hq,${HQ_NAME},${HQ_IP},homepage:3000"
       HOMEPAGE_VAR_HQ_NAME: ${HQ_NAME}
       HOMEPAGE_VAR_HQ_IP: ${HQ_IP}
+      HOMEPAGE_VAR_HQ_NET: ${HQ_NET}  # the tailnet's name: vault is vault.<this>
       LOG_TARGETS: stdout
     volumes:
       # No Docker socket on purpose: it would give the dashboard root on hq.
