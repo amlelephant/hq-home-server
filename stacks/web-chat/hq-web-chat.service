@@ -1,5 +1,5 @@
 [Unit]
-Description=hq web pages: chat and tasks
+Description=hq web pages
 After=docker.service
 StartLimitIntervalSec=0
 
@@ -15,7 +15,8 @@ RuntimeDirectory=hq-web-chat
 RuntimeDirectoryMode=0700
 UMask=0077
 LimitCORE=0
-TasksMax=64
+# one thread per picture being loaded, and a page of photos loads many at once
+TasksMax=256
 MemoryMax=256M
 CapabilityBoundingSet=
 NoNewPrivileges=yes

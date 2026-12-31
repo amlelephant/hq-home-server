@@ -9,7 +9,7 @@
     - Media:
         href: https://vault.{{HOMEPAGE_VAR_HQ_NET}}
     - Photos:
-        href: https://vault.{{HOMEPAGE_VAR_HQ_NET}}:8443
+        href: https://{{HOMEPAGE_VAR_HQ_NAME}}/photos
     - Audiobooks:
         href: https://{{HOMEPAGE_VAR_HQ_NAME}}/audiobooks
     - Satisfactory:

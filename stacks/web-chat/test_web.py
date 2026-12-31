@@ -569,6 +569,8 @@ def run_links():
     check("live.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "createTextNode" in js)
     js = (HERE / "books.js").read_text()
     check("books.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "outerHTML" not in js)
+    js = (HERE / "photos.js").read_text()
+    check("photos.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "outerHTML" not in js)
 
 
 run_links()
@@ -587,7 +589,7 @@ def run_theme():
     check("what he wrote is never changed", "my note about #fff and color-scheme:light" in night)
     day = web.page("<p>x</p>", dark=False)
     check("by day it's as before", "background:#fff;color:#111;color-scheme:light" in day)
-    every = web.CSS + web.tasklist.CSS + web.fitness.CSS + web.books.CSS + web.LOG_CSS
+    every = web.CSS + web.tasklist.CSS + web.fitness.CSS + web.books.CSS + web.photos.CSS + web.LOG_CSS
     missing = {c.lower() for c in web.COLOR.findall(every)} - set(web.DARK)
     check("every color on the site has a dark one", not missing)
 
@@ -738,9 +740,160 @@ def run_books():
     check("books sign out", code == 303 and head["Location"] == "/audiobooks" and GOOD not in tokens)
 
 
+PIC, CLIP, NONE, ALBUM, PERSON = (f"{n}{n}{n}{n}{n}{n}{n}{n}-2222-3333-4444-555555555555" for n in "abcde")
+PHOTOS_KEY = "madeUpPhotosKeyForTheTestsOnly"
+immich = {"down": False, "keys": set(), "asked": [], "connections": 0}
+
+
+class FakeImmich(FakeShelf):
+    """Immich, as much of it as the pages use. Anything that changes something isn't here, so using it would fail a test."""
+    protocol_version = "HTTP/1.1"  # keeps connections open, like the real one
+
+    def setup(self):
+        immich["connections"] += 1
+        super().setup()
+
+    def do_PATCH(self):
+        immich["asked"].append(("PATCH", self.path, None))
+        self.give({}, 403)
+
+    do_PUT = do_DELETE = do_PATCH
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        immich["asked"].append(("POST", self.path, body))
+        if self.path == "/api/search/smart":
+            return self.give({"assets": {"items": [self.asset(PIC, "IMAGE")]}})
+        if self.path == "/api/download/archive":  # no length: the zip is made while it's sent
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            return self.wfile.write(b"b\r\nmade up zip\r\n0\r\n\r\n")
+        self.give({}, 403)
+
+    def asset(self, number, kind):
+        return {"id": number, "type": kind, "duration": None if kind == "IMAGE" else 65000, "localDateTime": "2025-12-31T09:00:00+00:00",
+                "originalFileName": 'Made up "é"\r\nX-Evil: 1.heic', "people": [{"name": "Made up person " + EVIL}],
+                "exifInfo": {"city": "Made up town", "model": "Made up camera", "exifImageWidth": 40, "exifImageHeight": 30, "fileSizeInByte": 2500000}}
+
+    def do_GET(self):
+        immich["keys"].add(self.headers.get("x-api-key"))
+        immich["asked"].append(("GET", self.path, None))
+        url = urlsplit(self.path)
+        ask, path = {k: v[0] for k, v in parse_qs(url.query).items()}, url.path
+        if immich["down"]:
+            return self.give({}, 500)
+        if path == "/api/timeline/buckets":
+            return self.give([{"timeBucket": "2026-12-01", "count": 2}, {"timeBucket": "2026-11-01", "count": 0}])
+        if path == "/api/timeline/bucket":
+            return self.give({"id": [PIC, CLIP], "isImage": [True, False], "duration": [None, 65000],
+                              "fileCreatedAt": ["2026-12-05T03:00:00", "2026-12-01T12:00:00.000Z"], "localOffsetHours": [-6, 5.5]})
+        if path == "/api/memories":
+            return self.give([{"type": "on_this_day", "data": {"year": 2024}, "assets": [self.asset(PIC, "IMAGE")]}, {"type": "other", "data": {}, "assets": []}])
+        if path == "/api/albums":
+            return self.give([{"id": ALBUM, "albumName": "Made up album " + EVIL, "assetCount": 2, "albumThumbnailAssetId": PIC, "endDate": "2026-12-05"},
+                              {"id": NONE, "albumName": "Made up empty", "assetCount": 0}])
+        if path == "/api/search/person":
+            return self.give([{"id": PERSON, "name": "Made up person " + EVIL}])
+        if path == f"/api/people/{PERSON}":
+            return self.give({"id": PERSON, "name": "Made up person " + EVIL})
+        if path == f"/api/assets/{PIC}":
+            return self.give(self.asset(PIC, "IMAGE"))
+        if path in (f"/api/assets/{PIC}/thumbnail", f"/api/people/{PERSON}/thumbnail"):
+            return self.give(f'made up {ask.get("size", "face")}'.encode(), kind="image/webp")
+        if path == f"/api/assets/{CLIP}/thumbnail":
+            return self.give(b"<script>", kind="text/html")
+        if path == f"/api/assets/{PIC}/original":
+            return self.give(SOUND, kind="image/heic")
+        if path == f"/api/assets/{CLIP}/video/playback":
+            a, b = (int(x) for x in re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers["Range"]).groups())
+            return self.give(SOUND[a:b + 1], 206, "video/mp4", [("Content-Range", f"bytes {a}-{b}/{len(SOUND)}")])
+        self.give({}, 400)
+
+
+def run_photos():
+    tokens[GOOD] = AIDEN
+    p = lambda path, *a, **k: ask(path, *a, where=PHOTOS, **k)
+
+    def raw(path, method="GET", body=None, token=GOOD, origin=ORIGIN, headers=()):
+        conn = Local(PHOTOS)
+        conn.request(method, path, body, {**({"Cookie": f"__Host-hq={token}"} if token else {}), **({"Origin": origin} if origin else {}), **dict(headers)})
+        reply = conn.getresponse()
+        return reply.status, reply.headers, reply.read()
+    check("photos socket is private", os.stat(PHOTOS).st_mode & 0o777 == 0o600)
+    for path in ("/", "/albums", "/?q=dog", f"/?album={ALBUM}", f"/original/{PIC}", f"/zip/{ALBUM}"):
+        code, _, page = p(path)
+        check(f"photos {path[:10]} asks for a login", code == 200 and 'action="/photos/login"' in page and "Made up" not in page)
+    check("photos refuse another account", "December" not in p("/", token="otherstoken")[2])
+    for path in (f"/small/{PIC}", f"/large/{PIC}", f"/video/{CLIP}", f"/face/{PERSON}", "/month/2026-12", f"/about/{PIC}"):
+        check(f"{path[:7]} needs a login", raw(path, token=None)[0] == 401 and raw(path, token="otherstoken")[0] == 401)
+    check("nothing was asked of Immich without a login", not immich["asked"])
+    code, head, page = p("/", token=GOOD)
+    check("photos by month, with this day in other years", code == 200 and 'data-month="2026-12" data-count="2"' in page and "On this day" in page and "ago</b><span>1 photo<" in page)
+    check("only our own script, pictures and video", "script-src 'self'" in head["Content-Security-Policy"] and "media-src 'self'" in head["Content-Security-Policy"])
+    code, _, data = raw("/month/2026-12")
+    check("a month: length, and the time where it was taken", json.loads(data) == [[PIC, 0, "2026-12-04T21:00:00"], [CLIP, 65000, "2026-12-01T17:30:00"]])
+    check("archived and locked photos stay out", all("visibility=timeline" in x[1] for x in immich["asked"] if "/timeline/" in x[1]))
+    for path in (f"/?album={ALBUM}", f"/?person={PERSON}", "/?favorites=1", "/?q=" + "dog", "/albums"):
+        code, _, page = p(path, token=GOOD)
+        tags = Tags(page)
+        check(f"{path[:6]} page, and names can't become tags", code == 200 and tags.found.count("script") == 1 and "alert(1)</script>" not in page
+              and not any(n.startswith("on") for n, _ in tags.attrs))
+    page = p("/albums", token=GOOD)[2]
+    check("albums, without the empty one", "Made up album" in page and "2 photos" in page and "Made up empty" not in page)
+    raw(f"/month/2026-12?album={ALBUM}")
+    check("an album's months are the album's", f"albumId={ALBUM}" in immich["asked"][-1][1])
+    page = p("/?q=dog", token=GOOD)[2]
+    check("search finds people and photos", "Made up person" in page and "Closest matches" in page and PIC in page
+          and ("POST", "/api/search/smart", {"query": "dog", "size": 200}) in immich["asked"])
+    code, _, data = raw(f"/about/{PIC}")
+    rows = dict(json.loads(data)["rows"])
+    check("details", code == 200 and rows["Place"] == "Made up town" and rows["Camera"] == "Made up camera" and rows["Size"] == "40 × 30 · 2.5 MB")
+    code, head, data = raw(f"/small/{PIC}")
+    check("small picture, kept by the browser", code == 200 and data == b"made up thumbnail" and "private" in head["Cache-Control"])
+    check("large picture and face", raw(f"/large/{PIC}")[2] == b"made up preview" and raw(f"/face/{PERSON}")[2] == b"made up face")
+    check("only pictures come through as pictures", raw(f"/small/{CLIP}")[0] == 404)
+    code, head, data = raw(f"/video/{CLIP}", headers={"Range": "bytes=100-299"})
+    check("a piece of video", code == 206 and data == SOUND[100:300] and head["Content-Range"] == f"bytes 100-299/{len(SOUND)}")
+    code, head, data = raw(f"/original/{PIC}")
+    check("download: the original, under its own name, and the name can't add a header", code == 200 and data == SOUND and "X-Evil" not in head
+          and unquote(head["Content-Disposition"]).startswith("attachment; filename*=UTF-8''Made up \"é\"") and head["Cache-Control"] == "no-store")
+    download = lambda ids, **k: raw("/download", "POST", urlencode({"ids": ids}), headers={"Content-Type": "application/x-www-form-urlencoded"}, **k)
+    code, head, data = download(f"{PIC},{CLIP}")
+    check("several as one zip", code == 200 and data == b"made up zip" and head["Content-Disposition"].endswith(".zip")
+          and immich["asked"][-1] == ("POST", "/api/download/archive", {"assetIds": [PIC, CLIP]}))
+    code, head, data = raw(f"/zip/{ALBUM}")
+    check("a whole album as one zip", code == 200 and data == b"made up zip" and "Made%20up%20album" in head["Content-Disposition"])
+    count = len(immich["asked"])
+    check("a zip needs a login and this page", b"made up zip" not in download(PIC, token=None)[2] and download(PIC, origin="https://evil.example")[0] == 403
+          and all(download(x)[0] == 400 for x in ("", "../x", f"{PIC},x", ",".join([PIC] * 5001))) and len(immich["asked"]) == count)
+    check("odd paths", all(raw(x)[0] == 404 for x in ("/nope", "/small/1", f"/small/{PIC}/x", f"/small/{PIC}/../x", "/month/2026-13", "/month/2026-12-01",
+                                                      "/?album=../x", f"/month/2026-12?person=1", "/albums/x", "/zip/x", f"/about/{NONE}")))
+    check("it can't change anything", all(raw(f"/{x}/{PIC}", "POST", "a=1")[0] == 404 for x in ("small", "original", "delete"))
+          and {x[0] for x in immich["asked"]} == {"GET", "POST"} and {x[1] for x in immich["asked"] if x[0] == "POST"} == {"/api/search/smart", "/api/download/archive"})
+    check("the key never reaches the browser", immich["keys"] == {PHOTOS_KEY} and PHOTOS_KEY not in page and PHOTOS_KEY.encode() not in raw("/photos.js")[2])
+    before, done = immich["connections"], []
+    crowd = [threading.Thread(target=lambda: done.append(raw(f"/small/{PIC}")[0])) for _ in range(120)]
+    [t.start() for t in crowd], [t.join() for t in crowd]
+    check("a page of pictures at once", done == [200] * 120)
+    before = immich["connections"]
+    check("connections to vault are reused", all(raw(f"/small/{PIC}")[0] == 200 for _ in range(10)) and immich["connections"] == before)
+    immich["down"] = True
+    code, _, page = p("/", token=GOOD)
+    check("vault off: says so", code == 503 and "reach the photos on vault" in page and raw(f"/small/{PIC}")[0] == 503)
+    immich["down"] = False
+    check("then it comes back", p("/", token=GOOD)[0] == 200)
+    code, head, _ = p("/logout", "POST", token=GOOD)
+    check("photos sign out at once, pictures too", code == 303 and head["Location"] == "/photos" and GOOD not in tokens and raw(f"/small/{PIC}")[0] == 401)
+
+
 fake_shelf = ThreadingHTTPServer(("127.0.0.1", 0), FakeShelf)
 fake_shelf.daemon_threads = True
 threading.Thread(target=fake_shelf.serve_forever, daemon=True).start()
+fake_immich = ThreadingHTTPServer(("127.0.0.1", 0), FakeImmich)
+fake_immich.daemon_threads = True
+threading.Thread(target=fake_immich.serve_forever, daemon=True).start()
 fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
 fake.daemon_threads = True
 threading.Thread(target=fake.serve_forever, daemon=True).start()
@@ -757,7 +910,11 @@ with tempfile.TemporaryDirectory() as folder:
            "WEB_PROGRAM_EXPORT": os.path.join(folder, "export", "program.json"), "WEB_BOT_MEMORY": os.path.join(folder, "the assistant.sock"),
            "WEB_BOT_SELF": os.path.join(folder, "self.sock"), "WEB_QUICK_WAIT": "4",
            "WEB_BOOKS_SOCKET": os.path.join(folder, "books.sock"), "WEB_BOOKS_URL": f"http://127.0.0.1:{fake_shelf.server_port}",
-           "WEB_BOOKS_KEY": os.path.join(folder, "books-key")}
+           "WEB_BOOKS_KEY": os.path.join(folder, "books-key"),
+           "WEB_PHOTOS_SOCKET": os.path.join(folder, "photos.sock"), "WEB_PHOTOS_URL": f"http://127.0.0.1:{fake_immich.server_port}",
+           "WEB_PHOTOS_KEY": os.path.join(folder, "photos-key")}
+    PHOTOS = env["WEB_PHOTOS_SOCKET"]
+    Path(env["WEB_PHOTOS_KEY"]).write_text(PHOTOS_KEY + "\n")
     BOOKS = env["WEB_BOOKS_SOCKET"]
     Path(env["WEB_BOOKS_KEY"]).write_text(BOOKS_KEY + "\n")
     MEMSOCK = env["WEB_BOT_MEMORY"]
@@ -784,6 +941,7 @@ with tempfile.TemporaryDirectory() as folder:
         run_tasks()
         run_fitness()
         run_books()
+        run_photos()
         run_memory()
         run_self()
         run_quick()
@@ -801,7 +959,7 @@ with tempfile.TemporaryDirectory() as folder:
     finally:
         server.terminate()
         output = server.communicate(timeout=10)[0].decode()
-    check("logs hold no text", not any(w in output for w in ("made up", "Made up", BOOKS_KEY, "typo", GOOD, "keep", "Poster", "script", "150")))
+    check("logs hold no text", not any(w in output for w in ("made up", "Made up", BOOKS_KEY, PHOTOS_KEY, "typo", GOOD, "keep", "Poster", "script", "150")))
     if output.strip():
         print("server said:", output[:2000])
 print(f"{passed} passed, {len(failed)} failed")
