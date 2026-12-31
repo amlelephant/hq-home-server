@@ -567,6 +567,8 @@ def run_links():
           and [v for n, v in tags.attrs if n == "href"] == ["https://a.test/", "https://b.test/p?q=1&r=2"])
     js = (HERE / "live.js").read_text()
     check("live.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "createTextNode" in js)
+    js = (HERE / "books.js").read_text()
+    check("books.js never sets HTML", "innerHTML" not in js and "insertAdjacentHTML" not in js and "outerHTML" not in js)
 
 
 run_links()
@@ -585,7 +587,7 @@ def run_theme():
     check("what he wrote is never changed", "my note about #fff and color-scheme:light" in night)
     day = web.page("<p>x</p>", dark=False)
     check("by day it's as before", "background:#fff;color:#111;color-scheme:light" in day)
-    every = web.CSS + web.tasklist.CSS + web.fitness.CSS + web.LOG_CSS
+    every = web.CSS + web.tasklist.CSS + web.fitness.CSS + web.books.CSS + web.LOG_CSS
     missing = {c.lower() for c in web.COLOR.findall(every)} - set(web.DARK)
     check("every color on the site has a dark one", not missing)
 
@@ -616,6 +618,129 @@ def run_quick():
     check("making a key needs the password", "Wrong password" in ask("/shortcut", "POST", {"password": "nope"}, token=GOOD)[2])
 
 
+BOOK, OTHER_BOOK = "11111111-2222-3333-4444-555555555555", "99999999-2222-3333-4444-555555555555"
+BOOKS_KEY = "made.up.key-for-the-tests-only"
+SOUND = bytes(range(256)) * 40
+shelf = {"down": False, "saved": [], "keys": set(), "at": 130.0, "finished": False}
+
+
+class FakeShelf(BaseHTTPRequestHandler):
+    """Audiobookshelf, as much of it as the pages use."""
+    def log_message(self, *args):
+        pass
+
+    def give(self, value, status=200, kind="application/json", extra=()):
+        data = value if isinstance(value, bytes) else json.dumps(value).encode()
+        self.send_response(status)
+        for k, v in (("Content-Type", kind), ("Content-Length", str(len(data))), *extra):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def item(self, full):
+        about = {"title": "Made up book " + EVIL, "authorName": "Made up author " + EVIL, "narratorName": "Made up reader " + EVIL,
+                 "descriptionPlain": "Made up blurb " + EVIL}
+        media = {"metadata": about, "duration": 200.0, "coverPath": "/x/cover.jpg"}
+        if full:
+            media["tracks"] = [{"ino": "71", "startOffset": 0, "duration": 120.0}, {"ino": "72", "startOffset": 120.0, "duration": 80.0}]
+            media["chapters"] = [{"title": f"0{n}_made-up", "start": (n - 1) * 50.0, "end": n * 50.0} for n in range(1, 5)]
+        return {"id": BOOK, "mediaType": "book", "updatedAt": 7, "media": media}
+
+    def do_GET(self):
+        shelf["keys"].add(self.headers.get("Authorization"))
+        path = urlsplit(self.path).path
+        if shelf["down"]:
+            return self.give({}, 500)
+        if path == "/api/libraries":
+            return self.give({"libraries": [{"id": "pods", "mediaType": "podcast"}, {"id": "lib", "mediaType": "book"}]})
+        if path == "/api/libraries/lib/items":
+            return self.give({"results": [self.item(False)]})
+        if path == "/api/me":
+            return self.give({"mediaProgress": [{"libraryItemId": BOOK, "episodeId": None, "currentTime": shelf["at"], "isFinished": shelf["finished"], "lastUpdate": 5}]})
+        if path == f"/api/items/{BOOK}":
+            return self.give(self.item(True))
+        if path == f"/api/items/{BOOK}/cover":
+            return self.give(b"made up picture", kind="image/jpeg")
+        if path == f"/api/items/{BOOK}/file/72":
+            return self.give(b"<script>", kind="text/html")
+        if path == f"/api/items/{BOOK}/file/71":
+            part = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range") or "")
+            if not part:
+                return self.give(SOUND, kind="audio/mp4")
+            a, b = int(part[1]), int(part[2])
+            return self.give(SOUND[a:b + 1], 206, "audio/mp4", [("Content-Range", f"bytes {a}-{b}/{len(SOUND)}")])
+        self.give({}, 404)
+
+    def do_PATCH(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if shelf["down"]:
+            return self.give({}, 500)
+        shelf["saved"].append((self.path, body))
+        self.give(b"OK", kind="text/plain")
+
+
+def run_books():
+    tokens[GOOD] = AIDEN
+    b = lambda path, *a, **k: ask(path, *a, where=BOOKS, **k)
+
+    def raw(path, method="GET", body=None, token=GOOD, origin=ORIGIN, headers=()):
+        conn = Local(BOOKS)
+        conn.request(method, path, body, {**({"Cookie": f"__Host-hq={token}"} if token else {}), **({"Origin": origin} if origin else {}), **dict(headers)})
+        reply = conn.getresponse()
+        return reply.status, reply.headers, reply.read()
+    check("books socket is private", os.stat(BOOKS).st_mode & 0o777 == 0o600)
+    for path in ("/", "/audiobooks", f"/book/{BOOK}"):
+        code, _, page = b(path)
+        check(f"books {path} asks for a login", code == 200 and 'action="/audiobooks/login"' in page and "Made up" not in page)
+    check("books refuse another account", "Made up" not in b("/", token="otherstoken")[2])
+    for path in (f"/state/{BOOK}", f"/cover/{BOOK}", f"/audio/{BOOK}/71"):
+        check(f"{path[:6]} needs a login", raw(path, token=None)[0] == 401 and raw(path, token="otherstoken")[0] == 401)
+    code, head, page = b("/", token=GOOD)
+    tags = Tags(page)
+    check("books page lists the book and his place", code == 200 and "Made up book" in page and "Continue listening" in page and "1 min left" in page)
+    check("book details can't become tags", tags.found.count("script") == 1 and "alert(1)</script>" not in page and not any(n.startswith("on") for n, _ in tags.attrs))
+    check("only our own script, pictures and sound", "script-src 'self'" in head["Content-Security-Policy"] and "media-src 'self'" in head["Content-Security-Policy"])
+    check("other pages allow no sound", "media-src" not in ask("/", token=GOOD, where=FIT)[1]["Content-Security-Policy"])
+    code, _, page = b(f"/book/{BOOK}", token=GOOD)
+    check("book page: chapters, his place, file names tidied", code == 200 and page.count('data-at="') == 4 and "Chapter 3, 1 min left" in page
+          and '<li class="now"><button data-play' in page and "_made-up" not in page and Tags(page).found.count("script") == 1)
+    code, _, data = raw(f"/state/{BOOK}")
+    state = json.loads(data)
+    check("the player gets files, chapters and place", code == 200 and state["at"] == 130 and [t["ino"] for t in state["tracks"]] == ["71", "72"] and len(state["chapters"]) == 4)
+    check("the key never reaches the browser", BOOKS_KEY.encode() not in data and BOOKS_KEY not in page and shelf["keys"] == {f"Bearer {BOOKS_KEY}"})
+    code, head, data = raw(f"/cover/{BOOK}?v=7")
+    check("cover", code == 200 and data == b"made up picture" and "private" in head["Cache-Control"])
+    code, head, data = raw(f"/audio/{BOOK}/71", headers={"Range": "bytes=100-299"})
+    check("a piece of sound", code == 206 and data == SOUND[100:300] and head["Content-Range"] == f"bytes 100-299/{len(SOUND)}")
+    check("all the sound", raw(f"/audio/{BOOK}/71")[2] == SOUND)
+    check("only sound comes through as sound", raw(f"/audio/{BOOK}/72")[0] == 404)
+    check("odd paths", all(raw(p)[0] == 404 for p in ("/nope", "/book/1", f"/book/{BOOK}/x", f"/audio/{BOOK}/../71", f"/audio/{BOOK}/x", f"/state/{OTHER_BOOK}")))
+    place = lambda body, **k: raw("/place", "POST", json.dumps(body), headers={"Content-Type": "application/json"}, **k)[0]
+    check("saving a place needs a login and this page", place({"id": BOOK, "at": 5}, token=None) == 401
+          and place({"id": BOOK, "at": 5}, origin="https://evil.example") == 403 and not shelf["saved"])
+    check("place saved", place({"id": BOOK, "at": 50.0, "finished": False}) == 204 and shelf["saved"][-1] == (f"/api/me/progress/{BOOK}",
+          {"currentTime": 50.0, "duration": 200.0, "progress": 0.25, "isFinished": False}))
+    check("never past the end", place({"id": BOOK, "at": 9999}) == 204 and shelf["saved"][-1][1]["currentTime"] == 200)
+    count = len(shelf["saved"])
+    check("odd places refused", all(place(x) == 400 for x in ({"id": BOOK, "at": -1}, {"id": BOOK, "at": float("nan")}, {"id": "../me", "at": 1}, {"at": 1}, [], "x"))
+          and len(shelf["saved"]) == count)
+    code, head, _ = b("/finished", "POST", {"id": BOOK, "value": "1"}, GOOD)
+    check("mark finished", code == 303 and head["Location"] == f"/audiobooks/book/{BOOK}" and shelf["saved"][-1][1]["isFinished"] is True)
+    shelf["finished"] = True
+    page = b(f"/book/{BOOK}", token=GOOD)[2]
+    check("a finished book can be started again", "Listen again" in page and "Mark not finished" in page and "Continue listening" not in b("/", token=GOOD)[2])
+    shelf["finished"], shelf["down"] = False, True
+    code, _, page = b("/", token=GOOD)
+    check("vault off: says so, and the player knows", code == 503 and "reach the audiobooks" in page and place({"id": BOOK, "at": 5}) == 503)
+    shelf["down"] = False
+    check("then it comes back", b("/", token=GOOD)[0] == 200)
+    code, head, _ = b("/logout", "POST", token=GOOD)
+    check("books sign out", code == 303 and head["Location"] == "/audiobooks" and GOOD not in tokens)
+
+
+fake_shelf = ThreadingHTTPServer(("127.0.0.1", 0), FakeShelf)
+fake_shelf.daemon_threads = True
+threading.Thread(target=fake_shelf.serve_forever, daemon=True).start()
 fake = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
 fake.daemon_threads = True
 threading.Thread(target=fake.serve_forever, daemon=True).start()
@@ -630,7 +755,11 @@ with tempfile.TemporaryDirectory() as folder:
            "WEB_FITNESS_DB": os.path.join(folder, "fitness.db"), "WEB_TASKS_IN": os.path.join(folder, "tasks-in"), "WEB_BODY_IN": os.path.join(folder, "body-in"),
            "WEB_PHOTO_POLL": "0.2", "WEB_WORKOUTS_OUT": os.path.join(folder, "workouts-out"),
            "WEB_PROGRAM_EXPORT": os.path.join(folder, "export", "program.json"), "WEB_BOT_MEMORY": os.path.join(folder, "the assistant.sock"),
-           "WEB_BOT_SELF": os.path.join(folder, "self.sock"), "WEB_QUICK_WAIT": "4"}
+           "WEB_BOT_SELF": os.path.join(folder, "self.sock"), "WEB_QUICK_WAIT": "4",
+           "WEB_BOOKS_SOCKET": os.path.join(folder, "books.sock"), "WEB_BOOKS_URL": f"http://127.0.0.1:{fake_shelf.server_port}",
+           "WEB_BOOKS_KEY": os.path.join(folder, "books-key")}
+    BOOKS = env["WEB_BOOKS_SOCKET"]
+    Path(env["WEB_BOOKS_KEY"]).write_text(BOOKS_KEY + "\n")
     MEMSOCK = env["WEB_BOT_MEMORY"]
     SELFSOCK = env["WEB_BOT_SELF"]
     os.mkdir(os.path.join(folder, "tasks-in"))
@@ -654,6 +783,7 @@ with tempfile.TemporaryDirectory() as folder:
             run(prefix)
         run_tasks()
         run_fitness()
+        run_books()
         run_memory()
         run_self()
         run_quick()
@@ -671,7 +801,7 @@ with tempfile.TemporaryDirectory() as folder:
     finally:
         server.terminate()
         output = server.communicate(timeout=10)[0].decode()
-    check("logs hold no text", not any(w in output for w in ("made up", "typo", GOOD, "keep", "Poster", "script", "150")))
+    check("logs hold no text", not any(w in output for w in ("made up", "Made up", BOOKS_KEY, "typo", GOOD, "keep", "Poster", "script", "150")))
     if output.strip():
         print("server said:", output[:2000])
 print(f"{passed} passed, {len(failed)} failed")
